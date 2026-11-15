@@ -5,6 +5,9 @@ edition = "2024"
 
 [dependencies]
 axum = {version = "0.8.9", features=["ws"]}
+dotenvy = "0.15.7"
+jsonwebtoken = { version = "12.0.0", features = ["rust_crypto"] }
+serde = "1.0.229"
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-websockets = "0.13.3"
 tower = "0.5.3"
