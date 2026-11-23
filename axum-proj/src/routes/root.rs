@@ -1,6 +1,7 @@
+use super::super::structs::appstate::AppState;
 use axum::{Router, routing::get};
 
-pub fn build_router_root() -> Router {
+pub fn build_router_root() -> Router<AppState> {
     return Router::new().route("/", get(get_root));
 }
 

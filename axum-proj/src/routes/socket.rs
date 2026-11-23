@@ -9,20 +9,13 @@ use axum::{
     routing::get,
 };
 
+use crate::structs::db_structs::users::User;
+
 use super::super::auth::token_handle;
-use tokio::sync::broadcast;
+use super::super::structs::appstate::AppState;
 
-#[derive(Clone)]
-struct AppState {
-    tx: broadcast::Sender<String>,
-}
-
-pub fn socket_router() -> Router {
-    let (tx, _) = broadcast::channel::<String>(100);
-
-    Router::new()
-        .route("/", get(ws_handler))
-        .with_state(AppState { tx })
+pub fn socket_router() -> Router<AppState> {
+    Router::new().route("/", get(ws_handler))
 }
 
 async fn ws_handler(
@@ -44,6 +37,21 @@ async fn ws_handler(
     Ok(ws.on_upgrade(move |socket| handle_socket(socket, state, username)))
 }
 
+async fn temp(state: &AppState) {
+    let temp = sqlx::query_as!(User, "SELECT id , username FROM Users;")
+        .fetch_all(&state.db)
+        .await;
+
+    let val = match temp {
+        Ok(t) => t,
+        _ => Vec::new(),
+    };
+
+    for i in val {
+        println!("{} {}", i.id, i.username);
+    }
+}
+
 async fn handle_socket(mut socket: WebSocket, state: AppState, username: String) {
     // while let Some(Ok(msg)) = socket.recv().await {
     //     if let Message::Text(text) = msg {
@@ -54,13 +62,14 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, username: String)
     // }
     let mut rx = state.tx.subscribe();
 
+    temp(&state).await;
+
     loop {
         tokio::select! {
             //get from client to server
             incoming = socket.recv() => {
                 // Handle message from this client
                 if let Some(Ok(Message::Text(msg))) = incoming{
-                    println!("{}" , msg.clone().to_string());
 
 
 
