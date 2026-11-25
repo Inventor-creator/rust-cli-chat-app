@@ -69,21 +69,26 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, username: String)
             //get from client to server
             incoming = socket.recv() => {
                 // Handle message from this client
-                if let Some(Ok(Message::Text(msg))) = incoming{
-
-
-
-                    let _ = state.tx.send( format!("{}: {}", username , msg.to_string() ));
+                match incoming {
+                    Some(Ok(Message::Text(msg))) => {
+                        let _ = state.tx.send(format!("{}: {}", username, msg));
+                    }
+                    None | Some(Ok(Message::Close(_))) | Some(Err(_)) => break,
+                    _ => {}
                 }
             }
 
             //from server to the client
             outgoing = rx.recv() => {
                 // Send broadcast message to this client
-                if let Ok(text) = outgoing {
-                    let _ = socket
-                        .send(Message::Text(text.into()))
-                        .await;
+                match outgoing {
+                    Ok(text) => {
+                        if socket.send(Message::Text(text.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                 }
             }
 

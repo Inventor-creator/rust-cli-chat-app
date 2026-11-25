@@ -18,3 +18,9 @@ pub struct LogPayload {
     pub username: String,
     pub password: String,
 }
+
+#[derive(Debug, Serialize, Deserialize, FromRow)]
+pub struct UserPass {
+    pub u_id: Uuid,
+    pub pass: String,
+}
