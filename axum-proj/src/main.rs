@@ -1,4 +1,5 @@
 use axum::Router;
+use axum_proj::routes::rooms::build_room_router;
 use std::env;
 use std::error::Error;
 use std::net::SocketAddr;
@@ -9,21 +10,23 @@ use axum_proj::routes::socket::socket_router;
 
 use axum_proj::structs::appstate::AppState;
 use dotenvy;
-use tokio::sync::broadcast;
-
 use sqlx::PgPool;
+use std::{collections::HashMap, sync::Arc};
+use tokio::sync::RwLock;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
-    let (tx, _) = broadcast::channel::<String>(100);
-
     let db: PgPool = connect_db().await.ok().unwrap();
 
     let app = Router::new()
         .nest("/trial", build_router_root())
         .nest("/get_socket", socket_router())
         .nest("/auth", build_auth_router())
-        .with_state(AppState { tx, db });
+        .nest("/router", build_room_router())
+        .with_state(AppState {
+            db,
+            rooms: Arc::new(RwLock::new(HashMap::new())),
+        });
 
     let addr = SocketAddr::from(([127, 0, 0, 1], 3000));
 

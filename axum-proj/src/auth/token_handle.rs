@@ -1,4 +1,5 @@
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode};
+use sqlx::types::Uuid;
 
 use super::super::structs::claims::Claims;
 use std::env;
@@ -44,4 +45,12 @@ pub fn get_username_from_token(token: String) -> String {
         _ => return String::from("no claims found"),
     };
     return claims.sub;
+}
+
+pub fn get_uuid_from_token(token: String) -> Option<Uuid> {
+    let claims: Claims = match get_token_claims(token) {
+        Some(claim) => claim,
+        _ => return None,
+    };
+    return Some(claims.id);
 }

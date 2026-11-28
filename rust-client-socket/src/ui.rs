@@ -9,9 +9,10 @@ use ratatui::{
 use crate::{App, Field, Screen};
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
-    if app.mode != Screen::Chat {
-        draw_auth(frame, app);
-        return;
+    match app.mode {
+        Screen::Login | Screen::Register => return draw_auth(frame, app),
+        Screen::Rooms => return draw_rooms(frame, app),
+        Screen::Chat => {}
     }
     let areas = Layout::vertical([
         Constraint::Length(3),
@@ -28,7 +29,12 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             " AXUM / CHAT  ".cyan().bold(),
-            format!("{}  ", app.username).white(),
+            format!(
+                "{} • {}  ",
+                app.username,
+                app.room.as_ref().map_or("", |room| room.name.as_str())
+            )
+            .white(),
             app.status.as_str().fg(color),
         ]))
         .block(Block::default().borders(Borders::BOTTOM)),
@@ -52,7 +58,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     };
     frame.render_widget(
         Paragraph::new(if app.messages.is_empty() {
-            vec![Line::from("No messages yet. Say hello below.").dark_gray()]
+            vec![Line::from("No live messages yet. Say hello below.").dark_gray()]
         } else {
             visible
         })
@@ -87,11 +93,71 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
     frame.render_widget(
         Paragraph::new(format!(
-            " PgUp/PgDn scroll • End latest • Ctrl-L log out • Esc quit | {}",
+            " PgUp/PgDn scroll • End latest • Esc rooms • Ctrl-R retry • Ctrl-L logout | {}",
             app.server
         ))
         .dark_gray(),
         areas[3],
+    );
+}
+
+fn draw_rooms(frame: &mut Frame, app: &App) {
+    let areas = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Min(1),
+        Constraint::Length(3),
+    ])
+    .split(frame.area());
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            " AXUM / CHAT  ".cyan().bold(),
+            format!("{} • My chatrooms", app.username).white(),
+        ]))
+        .block(Block::default().borders(Borders::BOTTOM)),
+        areas[0],
+    );
+    let height = areas[1].height.saturating_sub(2) as usize;
+    let start = app.selected.saturating_sub(height.saturating_sub(1));
+    let lines: Vec<Line> = if app.rooms_loading {
+        vec![Line::from("Loading your chatrooms…").yellow()]
+    } else if app.rooms_error && app.rooms.is_empty() {
+        vec![Line::from("Could not load chatrooms. Press R to retry.").yellow()]
+    } else if app.rooms.is_empty() {
+        vec![Line::from("No chatrooms to display. Press R to refresh.").dark_gray()]
+    } else {
+        app.rooms
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(height)
+            .map(|(index, room)| {
+                let line = Line::from(format!(
+                    "{} {}",
+                    if index == app.selected { "›" } else { " " },
+                    room.name
+                ));
+                if index == app.selected {
+                    line.cyan().bold()
+                } else {
+                    line
+                }
+            })
+            .collect()
+    };
+    frame.render_widget(
+        Paragraph::new(lines).block(
+            Block::bordered()
+                .title(" My chatrooms ")
+                .border_style(Style::default().fg(Color::DarkGray)),
+        ),
+        areas[1],
+    );
+    frame.render_widget(
+        Paragraph::new(format!(
+            " {}\n ↑/↓ or J/K select • Enter open • R refresh • Ctrl-L logout • Esc quit",
+            app.status
+        )),
+        areas[2],
     );
 }
 
@@ -217,6 +283,12 @@ mod tests {
                 password: String::new(),
                 confirm: String::new(),
                 loading: false,
+                session: None,
+                rooms: Vec::new(),
+                selected: 0,
+                rooms_loading: false,
+                rooms_error: false,
+                room: None,
                 input: "draft".into(),
                 messages: VecDeque::from(["alice: hello".into()]),
                 status: "Connected".into(),
@@ -248,6 +320,12 @@ mod tests {
             password: String::new(),
             confirm: String::new(),
             loading: false,
+            session: None,
+            rooms: Vec::new(),
+            selected: 0,
+            rooms_loading: false,
+            rooms_error: false,
+            room: None,
             input: String::new(),
             messages: VecDeque::from([
                 "alice: hello".into(),
@@ -266,5 +344,47 @@ mod tests {
         // Both wrapped lines retain the sender's alignment.
         assert!(row(6).find("alice: 123").unwrap() < 10);
         assert!(row(7).find("890").unwrap() > 1);
+    }
+
+    #[test]
+    fn room_list_renders_empty_error_and_selection() {
+        let mut terminal = Terminal::new(TestBackend::new(80, 18)).expect("terminal");
+        let mut app = App {
+            username: "alice".into(),
+            server: "localhost".into(),
+            mode: Screen::Rooms,
+            field: Field::Username,
+            password: String::new(),
+            confirm: String::new(),
+            loading: false,
+            session: None,
+            rooms: Vec::new(),
+            selected: 0,
+            rooms_loading: false,
+            rooms_error: false,
+            room: None,
+            input: String::new(),
+            messages: VecDeque::new(),
+            status: String::new(),
+            connected: false,
+            scroll: 0,
+        };
+        let row = |terminal: &Terminal<TestBackend>, y| {
+            (0..80)
+                .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                .collect::<String>()
+        };
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(row(&terminal, 4).contains("No chatrooms"));
+        app.rooms_error = true;
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(row(&terminal, 4).contains("Could not load"));
+        app.rooms_error = false;
+        app.rooms.push(crate::network::Room {
+            id: uuid::Uuid::nil(),
+            name: "Friends".into(),
+        });
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert!(row(&terminal, 4).contains("Friends"));
     }
 }

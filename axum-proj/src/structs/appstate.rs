@@ -1,8 +1,10 @@
-use sqlx::PgPool;
-use tokio::sync::broadcast;
+use sqlx::{PgPool, types::Uuid};
+use std::{collections::HashMap, sync::Arc};
+use tokio::sync::{RwLock, broadcast};
 
 #[derive(Clone)]
 pub struct AppState {
-    pub tx: broadcast::Sender<String>,
     pub db: PgPool,
+    //maps rooms uuid to a socket.
+    pub rooms: Arc<RwLock<HashMap<Uuid, broadcast::Sender<String>>>>,
 }

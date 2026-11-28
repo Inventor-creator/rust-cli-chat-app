@@ -1,3 +1,5 @@
+use super::rooms::is_member;
+use axum::extract::Path;
 use axum::http::{HeaderMap, StatusCode};
 use axum::{
     Router,
@@ -8,8 +10,9 @@ use axum::{
     response::Response,
     routing::get,
 };
-
-use crate::structs::db_structs::users::User;
+use sqlx::PgPool;
+use sqlx::types::Uuid;
+use tokio::sync::broadcast;
 
 use super::super::auth::token_handle;
 use super::super::structs::appstate::AppState;
@@ -18,10 +21,11 @@ pub fn socket_router() -> Router<AppState> {
     Router::new().route("/", get(ws_handler))
 }
 
-async fn ws_handler(
+pub async fn ws_handler(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
     headers: HeaderMap,
+    Path(room_id): Path<Uuid>,
 ) -> Result<Response, StatusCode> {
     let token = headers
         .get("Authorization")
@@ -33,37 +37,40 @@ async fn ws_handler(
     }
 
     let username: String = token_handle::get_username_from_token(token.to_string());
+    let u_id: Uuid = token_handle::get_uuid_from_token(token.to_string()).unwrap();
 
-    Ok(ws.on_upgrade(move |socket| handle_socket(socket, state, username)))
-}
+    if !is_member(&room_id, &u_id, &state.db).await {
+        return Err(StatusCode::FORBIDDEN);
+    }
 
-async fn temp(state: &AppState) {
-    let temp = sqlx::query_as!(User, "SELECT id , username FROM Users;")
-        .fetch_all(&state.db)
-        .await;
+    let tx = {
+        let mut rooms = state.rooms.write().await;
 
-    let val = match temp {
-        Ok(t) => t,
-        _ => Vec::new(),
+        rooms
+            .entry(room_id)
+            .or_insert_with(|| broadcast::channel::<String>(100).0)
+            .clone()
     };
 
-    for i in val {
-        println!("{} {}", i.id, i.username);
-    }
+    let rx = tx.subscribe();
+
+    //also send the latest 50 or so msgs to the client
+    //
+
+    Ok(ws.on_upgrade(move |socket| async move {
+        handle_socket(socket, tx, rx, username, u_id, room_id, &state.db).await;
+    }))
 }
 
-async fn handle_socket(mut socket: WebSocket, state: AppState, username: String) {
-    // while let Some(Ok(msg)) = socket.recv().await {
-    //     if let Message::Text(text) = msg {
-    //         // Echo the message back
-    //         let _ = socket.send(Message::Text(text)).await;
-    //     }
-
-    // }
-    let mut rx = state.tx.subscribe();
-
-    temp(&state).await;
-
+async fn handle_socket(
+    mut socket: WebSocket,
+    tx: broadcast::Sender<String>,
+    mut rx: broadcast::Receiver<String>,
+    username: String,
+    u_id: Uuid,
+    room_id: Uuid,
+    db: &PgPool,
+) {
     loop {
         tokio::select! {
             //get from client to server
@@ -71,7 +78,11 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, username: String)
                 // Handle message from this client
                 match incoming {
                     Some(Ok(Message::Text(msg))) => {
-                        let _ = state.tx.send(format!("{}: {}", username, msg));
+
+                        save_msgs(&u_id , &room_id, &msg.as_str() , db).await;
+
+                        let _ = tx.send(format!("{}: {}", username, msg));
+
                     }
                     None | Some(Ok(Message::Close(_))) | Some(Err(_)) => break,
                     _ => {}
@@ -95,4 +106,15 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, username: String)
 
         }
     }
+}
+
+async fn save_msgs(u_id: &Uuid, r_id: &Uuid, content: &str, db: &PgPool) {
+    let result = sqlx::query!(
+        "INSERT INTO messages(user_id , chatroom_id, content) VALUES($1 ,$2, $3)",
+        u_id,
+        r_id,
+        content
+    )
+    .execute(db)
+    .await;
 }

@@ -3,36 +3,79 @@
 Ratatui frontend for `../axum-proj`. Message history sits above a fixed bottom
 chatbox. Messages are shown when broadcast back by the server.
 
-Start the server in one terminal:
+Start the server in one terminal (configure its separate `DATABASE_URL` and
+`SECRET` in `axum-proj/.env` or the environment first):
 
 ```sh
 cd axum-proj
-SECRET=local-development-secret cargo run
+cargo run
 ```
 
-Start a client in another terminal (repeat to chat with another account):
+Start a client in another terminal, from the repository root:
 
 ```sh
 cd rust-client-socket
+cp .env.example .env
 cargo run
-# Optional server URL:
-0.0.1:3000
 ```
+
+The frontend's `.env` contains only:
+
+```dotenv
+SERVER_URL=http://127.0.0.1:3000
+```
+
+`.env` is loaded **only from the process's current working directory**, not
+from the executable's directory or parent directories. An already-set
+`SERVER_URL` environment variable overrides `.env`; an optional URL argument
+overrides both. Without either, the client defaults to
+`http://127.0.0.1:3000`. For example:
+
+```sh
+SERVER_URL=http://127.0.0.1:4000 cargo run
+cargo run -- http://127.0.0.1:4000
+```
+
+To install and run the CLI from anywhere, from the repository root:
+
+```sh
+cargo install --path rust-client-socket
+mkdir -p "$HOME/.config/axum-chat"
+cp rust-client-socket/.env.example "$HOME/.config/axum-chat/.env"
+cd "$HOME/.config/axum-chat"
+rust-server-socket
+```
+
+Change `SERVER_URL` in that directory's `.env` if the backend is elsewhere.
+Never copy the backend's `.env` into the frontend: the frontend needs no
+database credentials or signing key.
 
 Log in with an existing account, or press Ctrl-R to switch to registration.
 Tab moves between fields; Enter submits. Registration requires a matching
-password confirmation. A successful login or registration opens the chat.
+password confirmation. Authentication opens **My chatrooms**. Use Up/Down
+(or J/K) to choose a room, Enter to open it, R to refresh, or Ctrl-L to log out.
+An empty list means you need to be added to a room by another user; the client
+does not create or join rooms.
+
 In chat, use Enter to send, Backspace to edit, PgUp/PgDn to scroll, End to
-return to the latest message, Ctrl-L to log out, and Esc or Ctrl-C to exit.
-The client reconnects every three seconds when offline and keeps unsent
-drafts. An expired session returns to login. History is in memory only (2,000
-messages); the server does not persist or replay messages.
+return to the latest message, Esc to go back to My chatrooms, Ctrl-R to retry
+a failed connection, Ctrl-L to log out, and Ctrl-C to exit. The client
+reconnects every three seconds when offline and keeps unsent drafts.
+An expired session returns to login. Messages appear only when broadcast back
+by the server; sending a frame is not a persistence acknowledgment. History
+is in memory only (2,000 messages per visit); no history fetch or replay is
+implemented by the backend.
 
 The client posts JSON `{ "username": "...", "password": "..." }` to
 `/auth/login` or `/auth/register`. Both return a plain-text raw JWT (valid for
 one hour), which the client sends in the WebSocket `Authorization` header at
-`/get_socket/`. The token and password remain in process memory only, and
-logging out closes the socket and clears authentication state. The backend
+`/router/connect_to_room/{room_id}` using the selected room UUID.
+`GET /router/get_rooms` expects JSON `{ "user_id": "<UUID>" }` and returns a JSON
+array of `{ "id": "<UUID>", "name": "..." }`. The client sends the same raw
+JWT in the `Authorization` header, but the current room-list handler does
+not validate it; it trusts `user_id` in the request body. The token and
+password remain in process memory only; returning to the room list closes
+the socket without logging out. The backend
 requires `DATABASE_URL` (PostgreSQL with `users` and `users_passes` tables)
 and `SECRET` in `axum-proj/.env` or the environment. Set `SECRET` explicitly:
 token validation requires it. Use HTTPS for remote servers.
