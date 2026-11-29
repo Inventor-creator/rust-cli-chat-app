@@ -1,19 +1,25 @@
 use ratatui::{
     Frame,
-    layout::{Alignment, Constraint, Layout},
+    layout::{Alignment, Constraint, Layout, Rect},
     style::{Color, Style, Stylize},
     text::Line,
-    widgets::{Block, Borders, Paragraph, Wrap},
+    widgets::{Block, Borders, Clear, Paragraph, Wrap},
 };
 
 use crate::{App, Field, Screen};
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     match app.mode {
-        Screen::Login | Screen::Register => return draw_auth(frame, app),
-        Screen::Rooms => return draw_rooms(frame, app),
-        Screen::Chat => {}
+        Screen::Login | Screen::Register => draw_auth(frame, app),
+        Screen::Rooms => draw_rooms(frame, app),
+        Screen::Chat => draw_chat(frame, app),
     }
+    if app.menu.is_some() {
+        draw_menu(frame, app);
+    }
+}
+
+fn draw_chat(frame: &mut Frame, app: &mut App) {
     let areas = Layout::vertical([
         Constraint::Length(3),
         Constraint::Min(1),
@@ -88,12 +94,12 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         ),
         areas[2],
     );
-    if areas[2].width > 2 && areas[2].height > 2 {
+    if app.menu.is_none() && areas[2].width > 2 && areas[2].height > 2 {
         frame.set_cursor_position((areas[2].x + 1 + used as u16, areas[2].y + 1));
     }
     frame.render_widget(
         Paragraph::new(format!(
-            " PgUp/PgDn scroll • End latest • Esc rooms • Ctrl-R retry • Ctrl-L logout | {}",
+            " Ctrl+: / Ctrl-P actions • Esc rooms • PgUp/PgDn scroll • Ctrl-L logout | {}",
             app.server
         ))
         .dark_gray(),
@@ -118,19 +124,28 @@ fn draw_rooms(frame: &mut Frame, app: &App) {
     );
     let height = areas[1].height.saturating_sub(2) as usize;
     let start = app.selected.saturating_sub(height.saturating_sub(1));
+    let visible = app.visible_rooms();
     let lines: Vec<Line> = if app.rooms_loading {
         vec![Line::from("Loading your chatrooms…").yellow()]
     } else if app.rooms_error && app.rooms.is_empty() {
         vec![Line::from("Could not load chatrooms. Press R to retry.").yellow()]
-    } else if app.rooms.is_empty() {
-        vec![Line::from("No chatrooms to display. Press R to refresh.").dark_gray()]
+    } else if visible.is_empty() {
+        vec![
+            Line::from(if app.room_search.is_empty() {
+                "No chatrooms to display. Press R to refresh."
+            } else {
+                "No matching chatrooms. Clear search to show all."
+            })
+            .dark_gray(),
+        ]
     } else {
-        app.rooms
+        visible
             .iter()
             .enumerate()
             .skip(start)
             .take(height)
-            .map(|(index, room)| {
+            .map(|(index, &room_index)| {
+                let room = &app.rooms[room_index];
                 let line = Line::from(format!(
                     "{} {}",
                     if index == app.selected { "›" } else { " " },
@@ -153,12 +168,93 @@ fn draw_rooms(frame: &mut Frame, app: &App) {
         areas[1],
     );
     frame.render_widget(
-        Paragraph::new(format!(
-            " {}\n ↑/↓ or J/K select • Enter open • R refresh • Ctrl-L logout • Esc quit",
-            app.status
-        )),
+        Paragraph::new(if app.searching_rooms {
+            format!(
+                " Search: {}_\n Type to filter • Enter/Esc done • Ctrl-U clear • Ctrl+: / Ctrl-P actions",
+                app.room_search
+            )
+        } else {
+            format!(
+                " {}\n ↑/↓ select • Enter open • / search • R refresh • Ctrl+: / Ctrl-P actions",
+                app.status
+            )
+        }),
         areas[2],
     );
+    if app.searching_rooms && app.menu.is_none() && areas[2].height > 0 {
+        frame.set_cursor_position((
+            areas[2].x
+                + 9
+                + app
+                    .room_search
+                    .chars()
+                    .count()
+                    .min(areas[2].width.saturating_sub(10) as usize) as u16,
+            areas[2].y,
+        ));
+    }
+}
+
+fn draw_menu(frame: &mut Frame, app: &App) {
+    let menu = app.menu.as_ref().expect("menu is open");
+    let area = frame.area();
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let width = area.width.min(56);
+    let height = area
+        .height
+        .min((menu.entries.len() as u16).saturating_add(2).max(3));
+    let popup = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    );
+    frame.render_widget(Clear, popup);
+    let visible_height = height.saturating_sub(2) as usize;
+    let start = menu
+        .selected
+        .saturating_sub(visible_height.saturating_sub(1));
+    let available = app.commands();
+    let lines: Vec<_> = menu
+        .entries
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(visible_height)
+        .map(|(index, entry)| {
+            let enabled = available
+                .iter()
+                .any(|current| current.action == entry.action);
+            let text = format!(
+                "{} {}  [{}]{}",
+                if index == menu.selected { "›" } else { " " },
+                entry.label,
+                entry.shortcut,
+                if enabled { "" } else { " (unavailable)" },
+            );
+            let line = Line::from(text);
+            if !enabled {
+                line.dark_gray()
+            } else if index == menu.selected {
+                line.cyan().bold()
+            } else {
+                line
+            }
+        })
+        .collect();
+    frame.render_widget(
+        Paragraph::new(lines).block(
+            Block::bordered()
+                .title(" Actions • ↑/↓ Enter • Esc close ")
+                .border_style(Style::default().fg(Color::Cyan)),
+        ),
+        popup,
+    );
+    if visible_height > 0 && width > 2 {
+        frame.set_cursor_position((popup.x + 1, popup.y + 1 + (menu.selected - start) as u16));
+    }
 }
 
 fn message_lines(message: &str, username: &str, width: usize) -> Vec<Line<'static>> {
@@ -238,7 +334,7 @@ fn draw_auth(frame: &mut Frame, app: &App) {
             )),
             area,
         );
-        if active && !app.loading && area.width > 2 && area.height > 2 {
+        if active && !app.loading && app.menu.is_none() && area.width > 2 && area.height > 2 {
             frame.set_cursor_position((
                 area.x + 1 + (value.chars().count() as u16).min(area.width - 2),
                 area.y + 1,
@@ -247,7 +343,7 @@ fn draw_auth(frame: &mut Frame, app: &App) {
     }
     frame.render_widget(
         Paragraph::new(format!(
-            "{}\nTab: next field • Enter: submit • Ctrl-R: {} • Esc: quit\n{}",
+            "{}\nTab: next field • Enter: submit • Ctrl-R: {} • Ctrl+: / Ctrl-P actions\n{}",
             app.status,
             if app.mode == Screen::Login {
                 "register"
@@ -288,12 +384,15 @@ mod tests {
                 selected: 0,
                 rooms_loading: false,
                 rooms_error: false,
+                room_search: String::new(),
+                searching_rooms: false,
                 room: None,
                 input: "draft".into(),
                 messages: VecDeque::from(["alice: hello".into()]),
                 status: "Connected".into(),
                 connected: true,
                 scroll: 0,
+                menu: None,
             };
             terminal.draw(|f| draw(f, &mut app)).expect("render");
             if width == 80 {
@@ -325,6 +424,8 @@ mod tests {
             selected: 0,
             rooms_loading: false,
             rooms_error: false,
+            room_search: String::new(),
+            searching_rooms: false,
             room: None,
             input: String::new(),
             messages: VecDeque::from([
@@ -335,6 +436,7 @@ mod tests {
             status: "Connected".into(),
             connected: true,
             scroll: 0,
+            menu: None,
         };
         terminal.draw(|f| draw(f, &mut app)).expect("render");
         let buffer = terminal.backend().buffer();
@@ -362,12 +464,15 @@ mod tests {
             selected: 0,
             rooms_loading: false,
             rooms_error: false,
+            room_search: String::new(),
+            searching_rooms: false,
             room: None,
             input: String::new(),
             messages: VecDeque::new(),
             status: String::new(),
             connected: false,
             scroll: 0,
+            menu: None,
         };
         let row = |terminal: &Terminal<TestBackend>, y| {
             (0..80)
@@ -386,5 +491,52 @@ mod tests {
         });
         terminal.draw(|f| draw(f, &mut app)).unwrap();
         assert!(row(&terminal, 4).contains("Friends"));
+    }
+
+    #[test]
+    fn action_popup_renders_on_every_screen_even_when_small() {
+        let mut app = App {
+            username: "alice".into(),
+            server: "localhost".into(),
+            mode: Screen::Login,
+            field: Field::Password,
+            password: "secret".into(),
+            confirm: String::new(),
+            loading: false,
+            session: None,
+            rooms: Vec::new(),
+            selected: 0,
+            rooms_loading: false,
+            rooms_error: false,
+            room_search: String::new(),
+            searching_rooms: false,
+            room: None,
+            input: "draft".into(),
+            messages: VecDeque::new(),
+            status: String::new(),
+            connected: false,
+            scroll: 0,
+            menu: None,
+        };
+        for mode in [Screen::Login, Screen::Register, Screen::Rooms, Screen::Chat] {
+            app.mode = mode;
+            app.menu = Some(crate::Menu {
+                entries: app.commands(),
+                selected: 0,
+            });
+            for (width, height) in [(80, 24), (20, 8), (1, 1)] {
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+                if width == 80 {
+                    let buffer = terminal.backend().buffer();
+                    let rendered = (0..height)
+                        .flat_map(|y| (0..width).map(move |x| buffer[(x, y)].symbol().to_string()))
+                        .collect::<String>();
+                    assert!(rendered.contains("Actions"));
+                }
+            }
+        }
+        assert_eq!(app.input, "draft");
+        assert_eq!(app.password, "secret");
     }
 }

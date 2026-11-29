@@ -53,9 +53,19 @@ database credentials or signing key.
 Log in with an existing account, or press Ctrl-R to switch to registration.
 Tab moves between fields; Enter submits. Registration requires a matching
 password confirmation. Authentication opens **My chatrooms**. Use Up/Down
-(or J/K) to choose a room, Enter to open it, R to refresh, or Ctrl-L to log out.
+(or J/K) to choose a room, Enter to open it, `/` to search loaded rooms,
+R to refresh, or Ctrl-L to log out. Search is local; Ctrl-U clears it and
+restores the full list. Enter or Esc finishes text entry without clearing it.
 An empty list means you need to be added to a room by another user; the client
 does not create or join rooms.
+
+Press **Ctrl+:** on any screen to open the action menu; **Ctrl-P** is a
+fallback for terminals that cannot report Ctrl+:. Some terminals report
+Ctrl+: as Ctrl+;, which is also accepted. Plain `:` still types normally.
+Use Up/Down and Enter to choose an action, Esc to dismiss, or the same
+shortcut to toggle the menu. The menu does not change a form or chat draft
+until you choose an action, and incoming messages continue to arrive.
+Returning to the chatroom list does not leave the room or remove membership.
 
 In chat, use Enter to send, Backspace to edit, PgUp/PgDn to scroll, End to
 return to the latest message, Esc to go back to My chatrooms, Ctrl-R to retry

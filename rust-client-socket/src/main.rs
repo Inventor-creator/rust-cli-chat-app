@@ -26,12 +26,15 @@ struct App {
     selected: usize,
     rooms_loading: bool,
     rooms_error: bool,
+    room_search: String,
+    searching_rooms: bool,
     room: Option<network::Room>,
     input: String,
     messages: VecDeque<String>,
     status: String,
     connected: bool,
     scroll: u16,
+    menu: Option<Menu>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,27 +64,67 @@ impl App {
         if key.kind != KeyEventKind::Press {
             return Action::None;
         }
+        if menu_shortcut(key) {
+            if self.menu.is_some() {
+                self.menu = None;
+            } else {
+                self.menu = Some(Menu {
+                    entries: self.commands(),
+                    selected: 0,
+                });
+            }
+            return Action::None;
+        }
         if matches!(key.code, KeyCode::Char('c')) && key.modifiers.contains(KeyModifiers::CONTROL) {
             return Action::Quit;
         }
+        if self.menu.is_some() {
+            return self.menu_key(key);
+        }
         if self.mode == Screen::Rooms {
+            if self.searching_rooms {
+                match key.code {
+                    KeyCode::Esc | KeyCode::Enter => self.searching_rooms = false,
+                    KeyCode::Backspace => {
+                        self.room_search.pop();
+                        self.selected = 0;
+                    }
+                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                        return self.activate(Action::ClearSearch);
+                    }
+                    KeyCode::Char(c)
+                        if !key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                            && !c.is_control() =>
+                    {
+                        self.room_search.push(c);
+                        self.selected = 0;
+                    }
+                    _ => {}
+                }
+                return Action::None;
+            }
             return match key.code {
                 KeyCode::Esc => Action::Quit,
                 KeyCode::Char('l') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     Action::Logout
                 }
                 KeyCode::Char('r' | 'R') if !self.rooms_loading => Action::FetchRooms,
+                KeyCode::Char('/') => self.activate(Action::SearchRooms),
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.activate(Action::ClearSearch)
+                }
                 KeyCode::Up | KeyCode::Char('k') => {
                     self.selected = self.selected.saturating_sub(1);
                     Action::None
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
-                    self.selected = (self.selected + 1).min(self.rooms.len().saturating_sub(1));
+                    self.selected =
+                        (self.selected + 1).min(self.visible_rooms().len().saturating_sub(1));
                     Action::None
                 }
-                KeyCode::Enter
-                    if !self.rooms_loading && self.rooms.get(self.selected).is_some() =>
-                {
+                KeyCode::Enter if !self.rooms_loading && self.selected_room().is_some() => {
                     Action::SelectRoom
                 }
                 _ => Action::None,
@@ -101,32 +144,12 @@ impl App {
                     };
                 }
                 KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    self.mode = if self.mode == Screen::Login {
-                        Screen::Register
-                    } else {
-                        Screen::Login
-                    };
-                    self.field = Field::Username;
-                    self.password.clear();
-                    self.confirm.clear();
-                    self.status.clear();
+                    return self.activate(Action::SwitchAuth);
                 }
                 KeyCode::Backspace => {
                     self.active_field().pop();
                 }
-                KeyCode::Enter => {
-                    if self.username.trim().is_empty() {
-                        self.status = "Enter a username.".into();
-                    } else if self.password.is_empty() {
-                        self.status = "Enter a password.".into();
-                    } else if self.mode == Screen::Register && self.password != self.confirm {
-                        self.status = "Passwords do not match.".into();
-                    } else {
-                        self.loading = true;
-                        self.status = "Please wait…".into();
-                        return Action::Authenticate;
-                    }
-                }
+                KeyCode::Enter => return self.activate(Action::Authenticate),
                 KeyCode::Char(c)
                     if !key
                         .modifiers
@@ -183,6 +206,174 @@ impl App {
         Action::None
     }
 
+    fn visible_rooms(&self) -> Vec<usize> {
+        let search = self.room_search.to_lowercase();
+        self.rooms
+            .iter()
+            .enumerate()
+            .filter(|(_, room)| room.name.to_lowercase().contains(&search))
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    fn selected_room(&self) -> Option<&network::Room> {
+        let index = *self.visible_rooms().get(self.selected)?;
+        self.rooms.get(index)
+    }
+
+    fn commands(&self) -> Vec<MenuEntry> {
+        let mut entries = match self.mode {
+            Screen::Login => {
+                let mut commands = Vec::new();
+                if !self.loading {
+                    commands.push(MenuEntry::new("Log in", "Enter", Action::Authenticate));
+                    commands.push(MenuEntry::new("Register", "Ctrl-R", Action::SwitchAuth));
+                }
+                commands
+            }
+            Screen::Register => {
+                let mut commands = Vec::new();
+                if !self.loading {
+                    commands.push(MenuEntry::new("Register", "Enter", Action::Authenticate));
+                    commands.push(MenuEntry::new(
+                        "Back to login",
+                        "Ctrl-R",
+                        Action::SwitchAuth,
+                    ));
+                }
+                commands
+            }
+            Screen::Rooms => {
+                let mut commands = vec![if self.searching_rooms {
+                    MenuEntry::new("Finish search", "Enter / Esc", Action::FinishSearch)
+                } else {
+                    MenuEntry::new("Search for chatroom", "/", Action::SearchRooms)
+                }];
+                if !self.room_search.is_empty() {
+                    commands.push(MenuEntry::new(
+                        "Clear search",
+                        "Ctrl-U",
+                        Action::ClearSearch,
+                    ));
+                }
+                if !self.rooms_loading {
+                    if self.selected_room().is_some() {
+                        commands.push(MenuEntry::new(
+                            "Open selected room",
+                            "Enter",
+                            Action::SelectRoom,
+                        ));
+                    }
+                    commands.push(MenuEntry::new("Refresh chatrooms", "R", Action::FetchRooms));
+                }
+                commands.push(MenuEntry::new("Log out", "Ctrl-L", Action::Logout));
+                commands
+            }
+            Screen::Chat => {
+                let mut commands = vec![MenuEntry::new("Back to chatrooms", "Esc", Action::Back)];
+                if !self.connected {
+                    commands.push(MenuEntry::new(
+                        "Retry connection",
+                        "Ctrl-R",
+                        Action::RetrySocket,
+                    ));
+                }
+                commands.push(MenuEntry::new("Log out", "Ctrl-L", Action::Logout));
+                commands
+            }
+        };
+        entries.push(MenuEntry::new("Quit", "Ctrl-C", Action::Quit));
+        entries
+    }
+
+    fn menu_key(&mut self, key: KeyEvent) -> Action {
+        let menu = self.menu.as_mut().expect("menu is open");
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => menu.selected = menu.selected.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => {
+                menu.selected = (menu.selected + 1).min(menu.entries.len().saturating_sub(1));
+            }
+            KeyCode::Esc => self.menu = None,
+            KeyCode::Enter => {
+                let action = menu.entries.get(menu.selected).map(|entry| entry.action);
+                if let Some(action) = action
+                    && self.commands().iter().any(|entry| entry.action == action)
+                {
+                    self.menu = None;
+                    return self.activate(action);
+                }
+            }
+            _ => {}
+        }
+        Action::None
+    }
+
+    fn activate(&mut self, action: Action) -> Action {
+        match action {
+            Action::Authenticate
+                if !self.loading && matches!(self.mode, Screen::Login | Screen::Register) =>
+            {
+                if self.username.trim().is_empty() {
+                    self.status = "Enter a username.".into();
+                } else if self.password.is_empty() {
+                    self.status = "Enter a password.".into();
+                } else if self.mode == Screen::Register && self.password != self.confirm {
+                    self.status = "Passwords do not match.".into();
+                } else {
+                    self.loading = true;
+                    self.status = "Please wait…".into();
+                    return Action::Authenticate;
+                }
+                Action::None
+            }
+            Action::SwitchAuth
+                if !self.loading && matches!(self.mode, Screen::Login | Screen::Register) =>
+            {
+                self.mode = if self.mode == Screen::Login {
+                    Screen::Register
+                } else {
+                    Screen::Login
+                };
+                self.field = Field::Username;
+                self.password.clear();
+                self.confirm.clear();
+                self.status.clear();
+                Action::None
+            }
+            Action::SearchRooms if self.mode == Screen::Rooms => {
+                self.searching_rooms = true;
+                Action::None
+            }
+            Action::FinishSearch if self.mode == Screen::Rooms && self.searching_rooms => {
+                self.searching_rooms = false;
+                Action::None
+            }
+            Action::ClearSearch if self.mode == Screen::Rooms && !self.room_search.is_empty() => {
+                self.room_search.clear();
+                self.searching_rooms = false;
+                self.selected = 0;
+                Action::None
+            }
+            Action::FetchRooms if self.mode == Screen::Rooms && self.rooms_loading => Action::None,
+            Action::SelectRoom
+                if self.mode == Screen::Rooms
+                    && (self.rooms_loading || self.selected_room().is_none()) =>
+            {
+                Action::None
+            }
+            Action::RetrySocket if self.mode != Screen::Chat || self.connected => Action::None,
+            Action::Back if self.mode != Screen::Chat => Action::None,
+            Action::Logout if !matches!(self.mode, Screen::Rooms | Screen::Chat) => Action::None,
+            Action::Quit
+            | Action::Back
+            | Action::Logout
+            | Action::FetchRooms
+            | Action::SelectRoom
+            | Action::RetrySocket => action,
+            _ => Action::None,
+        }
+    }
+
     fn active_field(&mut self) -> &mut String {
         match self.field {
             Field::Username => &mut self.username,
@@ -207,7 +398,10 @@ impl App {
         self.selected = 0;
         self.rooms_loading = false;
         self.rooms_error = false;
+        self.room_search.clear();
+        self.searching_rooms = false;
         self.room = None;
+        self.menu = None;
         self.status = reason.into();
     }
 
@@ -218,19 +412,52 @@ impl App {
         self.messages.clear();
         self.scroll = 0;
         self.connected = false;
+        self.menu = None;
         self.status = "Select a room or press R to refresh.".into();
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
     None,
     Authenticate,
+    SwitchAuth,
+    SearchRooms,
+    FinishSearch,
+    ClearSearch,
     FetchRooms,
     SelectRoom,
     RetrySocket,
     Back,
     Logout,
     Quit,
+}
+
+#[derive(Clone)]
+struct MenuEntry {
+    label: &'static str,
+    shortcut: &'static str,
+    action: Action,
+}
+
+impl MenuEntry {
+    fn new(label: &'static str, shortcut: &'static str, action: Action) -> Self {
+        Self {
+            label,
+            shortcut,
+            action,
+        }
+    }
+}
+
+struct Menu {
+    entries: Vec<MenuEntry>,
+    selected: usize,
+}
+
+fn menu_shortcut(key: KeyEvent) -> bool {
+    key.modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(key.code, KeyCode::Char('p' | 'P' | ':' | ';'))
 }
 
 struct SocketConnection {
@@ -305,7 +532,7 @@ async fn main() -> AppResult<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         println!(
-            "Usage: rust-server-socket [http://127.0.0.1:3000]\n\nSet SERVER_URL in .env in the current directory, or in the environment.\nAn explicit URL argument takes precedence.\n\nCtrl-R switches login/register • Tab changes field • Enter submits\nRooms: ↑/↓ select • Enter open • R refresh • Ctrl-L logout\nChat: Enter sends • PgUp/PgDn scroll • End latest • Esc rooms • Ctrl-R retry • Ctrl-L logout"
+            "Usage: rust-server-socket [http://127.0.0.1:3000]\n\nSet SERVER_URL in .env in the current directory, or in the environment.\nAn explicit URL argument takes precedence.\n\nCtrl+: or Ctrl-P opens the action menu on every screen.\nCtrl-R switches login/register • Tab changes field • Enter submits\nRooms: ↑/↓ select • Enter open • / search • R refresh • Ctrl-L logout\nChat: Enter sends • PgUp/PgDn scroll • End latest • Esc rooms • Ctrl-R retry • Ctrl-L logout"
         );
         return Ok(());
     }
@@ -338,12 +565,15 @@ async fn main() -> AppResult<()> {
         selected: 0,
         rooms_loading: false,
         rooms_error: false,
+        room_search: String::new(),
+        searching_rooms: false,
         room: None,
         input: String::new(),
         messages: VecDeque::new(),
         status: "Log in to join the chat.".into(),
         connected: false,
         scroll: 0,
+        menu: None,
     };
     let (auth_tx, mut auth_rx) = mpsc::channel(1);
     let (rooms_tx, mut rooms_rx) = mpsc::channel(1);
@@ -388,8 +618,10 @@ async fn main() -> AppResult<()> {
                             rooms_task = Some(start_rooms_fetch(&mut app, &server, &client, &rooms_tx));
                         }
                         Action::SelectRoom => {
-                            app.room = app.rooms.get(app.selected).cloned();
+                            app.room = app.selected_room().cloned();
                             app.mode = Screen::Chat;
+                            app.menu = None;
+                            app.searching_rooms = false;
                             app.messages.clear();
                             app.input.clear();
                             app.scroll = 0;
@@ -405,7 +637,7 @@ async fn main() -> AppResult<()> {
                             (incoming_tx, incoming) = mpsc::channel(128);
                             app.enter_rooms();
                         }
-                        Action::None => {}
+                        Action::None | Action::SwitchAuth | Action::SearchRooms | Action::FinishSearch | Action::ClearSearch => {}
                     },
                     Some(Err(error)) => return Err(error.into()),
                     None => break,
@@ -417,6 +649,7 @@ async fn main() -> AppResult<()> {
                         Some(Ok(session)) => {
                             app.session = Some(session);
                             app.mode = Screen::Rooms;
+                            app.menu = None;
                             app.rooms.clear();
                             rooms_task = Some(start_rooms_fetch(&mut app, &server, &client, &rooms_tx));
                         }
@@ -431,7 +664,7 @@ async fn main() -> AppResult<()> {
                         Some(Ok(rooms)) => {
                             app.rooms_error = false;
                             app.rooms = rooms;
-                            app.selected = app.selected.min(app.rooms.len().saturating_sub(1));
+                            app.selected = app.selected.min(app.visible_rooms().len().saturating_sub(1));
                             app.status = if app.rooms.is_empty() {
                                 "No chatrooms yet. Ask someone to add you, then press R to refresh.".into()
                             } else { format!("{} chatroom(s) • Enter to open", app.rooms.len()) };
@@ -507,12 +740,15 @@ mod tests {
             selected: 0,
             rooms_loading: false,
             rooms_error: false,
+            room_search: String::new(),
+            searching_rooms: false,
             room: None,
             input: String::new(),
             messages: VecDeque::new(),
             status: String::new(),
             connected: false,
             scroll: 0,
+            menu: None,
         }
     }
 
@@ -600,5 +836,159 @@ mod tests {
         assert_eq!(app.rooms.len(), 2);
         assert_eq!(app.selected, 1);
         assert!(app.room.is_none());
+    }
+
+    fn open_menu(app: &mut App) {
+        assert_eq!(
+            app.key(press(KeyCode::Char('p'), KeyModifiers::CONTROL), None),
+            Action::None
+        );
+        assert!(app.menu.is_some());
+    }
+
+    #[test]
+    fn login_and_registration_menu_use_existing_validation_and_navigation() {
+        let mut app = auth_app();
+        open_menu(&mut app);
+        assert_eq!(
+            app.key(press(KeyCode::Enter, KeyModifiers::NONE), None),
+            Action::None
+        );
+        assert_eq!(app.status, "Enter a username.");
+        assert!(app.menu.is_none());
+        app.username = "alice".into();
+        app.password = "secret".into();
+        open_menu(&mut app);
+        app.key(press(KeyCode::Down, KeyModifiers::NONE), None);
+        assert_eq!(
+            app.key(press(KeyCode::Enter, KeyModifiers::NONE), None),
+            Action::None
+        );
+        assert_eq!(app.mode, Screen::Register);
+        app.password = "secret".into();
+        app.confirm = "different".into();
+        open_menu(&mut app);
+        assert_eq!(
+            app.key(press(KeyCode::Enter, KeyModifiers::NONE), None),
+            Action::None
+        );
+        assert_eq!(app.status, "Passwords do not match.");
+        open_menu(&mut app);
+        app.key(press(KeyCode::Down, KeyModifiers::NONE), None);
+        app.key(press(KeyCode::Enter, KeyModifiers::NONE), None);
+        assert_eq!(app.mode, Screen::Login);
+        app.password = "secret".into();
+        open_menu(&mut app);
+        assert_eq!(
+            app.key(press(KeyCode::Enter, KeyModifiers::NONE), None),
+            Action::Authenticate
+        );
+        assert!(app.loading);
+        // Enter was consumed by the popup; a second submission is not possible while loading.
+        assert_eq!(
+            app.key(press(KeyCode::Enter, KeyModifiers::NONE), None),
+            Action::None
+        );
+    }
+
+    #[test]
+    fn room_search_filters_locally_and_menu_reopens_same_room() {
+        let mut app = auth_app();
+        app.mode = Screen::Rooms;
+        app.rooms = vec![
+            network::Room {
+                id: uuid::Uuid::nil(),
+                name: "Friends".into(),
+            },
+            network::Room {
+                id: uuid::Uuid::max(),
+                name: "Study group".into(),
+            },
+        ];
+        open_menu(&mut app);
+        assert_eq!(
+            app.key(press(KeyCode::Enter, KeyModifiers::NONE), None),
+            Action::None
+        );
+        assert!(app.searching_rooms);
+        for c in "study".chars() {
+            app.key(press(KeyCode::Char(c), KeyModifiers::NONE), None);
+        }
+        assert_eq!(app.visible_rooms(), vec![1]);
+        app.key(press(KeyCode::Enter, KeyModifiers::NONE), None);
+        open_menu(&mut app);
+        assert!(
+            app.commands()
+                .iter()
+                .any(|entry| entry.action == Action::ClearSearch)
+        );
+        // The selected room refers to the filtered item, not the first unfiltered room.
+        let chosen = app.selected_room().unwrap().clone();
+        app.menu = None;
+        app.room = Some(chosen.clone());
+        app.mode = Screen::Chat;
+        open_menu(&mut app);
+        assert_eq!(
+            app.key(press(KeyCode::Enter, KeyModifiers::NONE), None),
+            Action::Back
+        );
+        app.enter_rooms();
+        assert_eq!(app.selected_room(), Some(&chosen));
+        assert_eq!(
+            app.key(press(KeyCode::Enter, KeyModifiers::NONE), None),
+            Action::SelectRoom
+        );
+        open_menu(&mut app);
+        app.key(press(KeyCode::Down, KeyModifiers::NONE), None); // Clear search
+        app.key(press(KeyCode::Enter, KeyModifiers::NONE), None);
+        assert!(app.room_search.is_empty());
+        assert_eq!(app.visible_rooms(), vec![0, 1]);
+        assert_eq!(app.rooms.len(), 2);
+    }
+
+    #[test]
+    fn menu_preserves_draft_and_receives_messages_and_rechecks_availability() {
+        let mut app = auth_app();
+        app.mode = Screen::Chat;
+        app.room = Some(network::Room {
+            id: uuid::Uuid::nil(),
+            name: "Friends".into(),
+        });
+        app.input = "draft".into();
+        open_menu(&mut app);
+        app.push("bob: new message".into()); // event loop still processes WebSocket updates
+        assert_eq!(
+            app.key(press(KeyCode::Char('x'), KeyModifiers::NONE), None),
+            Action::None
+        );
+        assert_eq!(app.input, "draft");
+        app.key(press(KeyCode::Esc, KeyModifiers::NONE), None);
+        assert_eq!(app.mode, Screen::Chat);
+        assert_eq!(app.messages.len(), 1);
+        app.key(press(KeyCode::Char('!'), KeyModifiers::NONE), None);
+        assert_eq!(app.input, "draft!");
+        open_menu(&mut app);
+        app.key(press(KeyCode::Down, KeyModifiers::NONE), None); // Retry connection
+        app.connected = true; // status changes while menu is open
+        assert_eq!(
+            app.key(press(KeyCode::Enter, KeyModifiers::NONE), None),
+            Action::None
+        );
+        assert!(app.menu.is_some()); // unavailable command neither runs nor selects a replacement
+        app.key(press(KeyCode::Char('p'), KeyModifiers::CONTROL), None);
+        assert!(app.menu.is_none());
+        assert_eq!(app.input, "draft!");
+        // Plain colon must remain normal text.
+        app.key(press(KeyCode::Char(':'), KeyModifiers::SHIFT), None);
+        assert_eq!(app.input, "draft!:");
+        open_menu(&mut app);
+        app.key(
+            press(
+                KeyCode::Char(':'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ),
+            None,
+        );
+        assert!(app.menu.is_none());
     }
 }
