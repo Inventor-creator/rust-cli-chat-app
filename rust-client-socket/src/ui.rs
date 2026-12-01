@@ -53,12 +53,15 @@ fn draw_chat(frame: &mut Frame, app: &mut App) {
         .flat_map(|message| message_lines(message, &app.username, width))
         .collect();
     let height = areas[1].height.saturating_sub(2) as usize;
-    let max_scroll = lines.len().saturating_sub(height).min(u16::MAX as usize) as u16;
+    let max_scroll = lines.len().saturating_sub(height);
+    app.viewport.width = width;
+    app.viewport.height = height;
+    app.viewport.max_scroll = max_scroll;
     app.scroll = app.scroll.min(max_scroll);
-    let start = usize::from(max_scroll.saturating_sub(app.scroll));
+    let start = max_scroll.saturating_sub(app.scroll);
     let visible: Vec<_> = lines.into_iter().skip(start).take(height).collect();
     let title = if app.scroll == 0 {
-        " Messages • live "
+        " Messages • live (server history unavailable) "
     } else {
         " Messages • scrollback "
     };
@@ -99,7 +102,7 @@ fn draw_chat(frame: &mut Frame, app: &mut App) {
     }
     frame.render_widget(
         Paragraph::new(format!(
-            " Ctrl+: / Ctrl-P actions • Esc rooms • PgUp/PgDn scroll • Ctrl-L logout | {}",
+            " Ctrl+: / Ctrl-P actions • Ctrl+U/D scroll • End latest • Esc rooms | {}",
             app.server
         ))
         .dark_gray(),
@@ -257,7 +260,7 @@ fn draw_menu(frame: &mut Frame, app: &App) {
     }
 }
 
-fn message_lines(message: &str, username: &str, width: usize) -> Vec<Line<'static>> {
+pub(crate) fn message_lines(message: &str, username: &str, width: usize) -> Vec<Line<'static>> {
     // The server broadcasts "username: message", including to the sender.
     let own = !username.is_empty() && message.starts_with(&format!("{username}: "));
     let alignment = if own {
@@ -392,6 +395,8 @@ mod tests {
                 status: "Connected".into(),
                 connected: true,
                 scroll: 0,
+                viewport: Default::default(),
+                room_messages: Default::default(),
                 menu: None,
             };
             terminal.draw(|f| draw(f, &mut app)).expect("render");
@@ -404,6 +409,31 @@ mod tests {
                 };
                 assert!(row(4).contains("alice: hello"));
                 assert!(row(21).contains("draft"));
+                for n in 0..40 {
+                    app.push(format!("bob: line {n}"));
+                }
+                terminal.draw(|f| draw(f, &mut app)).expect("render");
+                app.activate(crate::Action::ScrollUp);
+                terminal.draw(|f| draw(f, &mut app)).expect("render");
+                let top_before = (1..79)
+                    .map(|x| terminal.backend().buffer()[(x, 4)].symbol())
+                    .collect::<String>();
+                // A long live message adds multiple rendered lines.
+                app.push(format!("bob: {}", "new ".repeat(80)));
+                terminal.draw(|f| draw(f, &mut app)).expect("render");
+                let top_after = (1..79)
+                    .map(|x| terminal.backend().buffer()[(x, 4)].symbol())
+                    .collect::<String>();
+                assert_eq!(top_before, top_after);
+                assert_eq!(app.input, "draft");
+                app.scroll = 0;
+                app.push("bob: following again".into());
+                terminal.draw(|f| draw(f, &mut app)).expect("render");
+                assert_eq!(app.scroll, 0);
+                let last_line = (1..79)
+                    .map(|x| terminal.backend().buffer()[(x, 18)].symbol())
+                    .collect::<String>();
+                assert!(last_line.contains("following again"));
             }
         }
     }
@@ -436,6 +466,8 @@ mod tests {
             status: "Connected".into(),
             connected: true,
             scroll: 0,
+            viewport: Default::default(),
+            room_messages: Default::default(),
             menu: None,
         };
         terminal.draw(|f| draw(f, &mut app)).expect("render");
@@ -472,6 +504,8 @@ mod tests {
             status: String::new(),
             connected: false,
             scroll: 0,
+            viewport: Default::default(),
+            room_messages: Default::default(),
             menu: None,
         };
         let row = |terminal: &Terminal<TestBackend>, y| {
@@ -516,6 +550,8 @@ mod tests {
             status: String::new(),
             connected: false,
             scroll: 0,
+            viewport: Default::default(),
+            room_messages: Default::default(),
             menu: None,
         };
         for mode in [Screen::Login, Screen::Register, Screen::Rooms, Screen::Chat] {

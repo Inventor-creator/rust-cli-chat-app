@@ -16,6 +16,7 @@ use tokio::sync::broadcast;
 
 use super::super::auth::token_handle;
 use super::super::structs::appstate::AppState;
+use super::messages::save_msgs;
 
 pub fn socket_router() -> Router<AppState> {
     Router::new().route("/", get(ws_handler))
@@ -106,15 +107,4 @@ async fn handle_socket(
 
         }
     }
-}
-
-async fn save_msgs(u_id: &Uuid, r_id: &Uuid, content: &str, db: &PgPool) {
-    let result = sqlx::query!(
-        "INSERT INTO messages(user_id , chatroom_id, content) VALUES($1 ,$2, $3)",
-        u_id,
-        r_id,
-        content
-    )
-    .execute(db)
-    .await;
 }

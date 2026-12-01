@@ -1,9 +1,10 @@
-use axum::Router;
-use axum_proj::routes::rooms::build_room_router;
+use axum::{Router, middleware};
+use axum_proj::routes::{messages::build_msg_router, rooms::build_room_router};
 use std::env;
 use std::error::Error;
 use std::net::SocketAddr;
 
+use axum_proj::auth::auth_middleware_fn;
 use axum_proj::routes::auth_routes::build_auth_router;
 use axum_proj::routes::root::build_router_root;
 use axum_proj::routes::socket::socket_router;
@@ -18,11 +19,16 @@ use tokio::sync::RwLock;
 async fn main() -> Result<(), Box<dyn Error>> {
     let db: PgPool = connect_db().await.ok().unwrap();
 
+    let protected_routes = Router::new()
+        .nest("/get_socket", socket_router())
+        .nest("/router", build_room_router())
+        .nest("/router", build_msg_router())
+        .route_layer(middleware::from_fn(auth_middleware_fn::auth_middleware));
+
     let app = Router::new()
         .nest("/trial", build_router_root())
-        .nest("/get_socket", socket_router())
         .nest("/auth", build_auth_router())
-        .nest("/router", build_room_router())
+        .merge(protected_routes)
         .with_state(AppState {
             db,
             rooms: Arc::new(RwLock::new(HashMap::new())),

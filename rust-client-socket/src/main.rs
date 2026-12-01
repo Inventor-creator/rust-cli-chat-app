@@ -1,7 +1,11 @@
 mod network;
 mod ui;
 
-use std::{collections::VecDeque, error::Error, time::Duration};
+use std::{
+    collections::{HashMap, VecDeque},
+    error::Error,
+    time::Duration,
+};
 
 use crossterm::event::{Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use futures_util::StreamExt;
@@ -33,8 +37,17 @@ struct App {
     messages: VecDeque<String>,
     status: String,
     connected: bool,
-    scroll: u16,
+    scroll: usize,
+    viewport: Viewport,
+    room_messages: HashMap<uuid::Uuid, VecDeque<String>>,
     menu: Option<Menu>,
+}
+
+#[derive(Default)]
+struct Viewport {
+    width: usize,
+    height: usize,
+    max_scroll: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +67,13 @@ enum Field {
 
 impl App {
     fn push(&mut self, message: String) {
+        // scroll is the rendered-line distance from the bottom. Add the new
+        // message's height only while reading scrollback to keep its anchor.
+        if self.scroll > 0 {
+            self.scroll = self.scroll.saturating_add(
+                ui::message_lines(&message, &self.username, self.viewport.width.max(1)).len(),
+            );
+        }
         if self.messages.len() == HISTORY_LIMIT {
             self.messages.pop_front();
         }
@@ -172,7 +192,13 @@ impl App {
             KeyCode::Char('l') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 return Action::Logout;
             }
-            KeyCode::PageUp => self.scroll = self.scroll.saturating_add(5),
+            KeyCode::Char('u' | 'U') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                return self.activate(Action::ScrollUp);
+            }
+            KeyCode::Char('d' | 'D') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                return self.activate(Action::ScrollDown);
+            }
+            KeyCode::PageUp => self.scroll_up(5),
             KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(5),
             KeyCode::End => self.scroll = 0,
             KeyCode::Backspace => {
@@ -186,7 +212,6 @@ impl App {
                     {
                         Ok(()) => {
                             self.input.clear();
-                            self.scroll = 0;
                         }
                         Err(_) => self.status = "Send queue full; try again shortly".into(),
                     }
@@ -279,6 +304,8 @@ impl App {
                     ));
                 }
                 commands.push(MenuEntry::new("Log out", "Ctrl-L", Action::Logout));
+                commands.push(MenuEntry::new("Scroll up", "Ctrl+U", Action::ScrollUp));
+                commands.push(MenuEntry::new("Scroll down", "Ctrl+D", Action::ScrollDown));
                 commands
             }
         };
@@ -310,6 +337,16 @@ impl App {
 
     fn activate(&mut self, action: Action) -> Action {
         match action {
+            Action::ScrollUp if self.mode == Screen::Chat => {
+                self.scroll_up((self.viewport.height / 2).max(1));
+                Action::None
+            }
+            Action::ScrollDown if self.mode == Screen::Chat => {
+                self.scroll = self
+                    .scroll
+                    .saturating_sub((self.viewport.height / 2).max(1));
+                Action::None
+            }
             Action::Authenticate
                 if !self.loading && matches!(self.mode, Screen::Login | Screen::Register) =>
             {
@@ -382,6 +419,31 @@ impl App {
         }
     }
 
+    fn scroll_up(&mut self, lines: usize) {
+        self.scroll = self
+            .scroll
+            .saturating_add(lines)
+            .min(self.viewport.max_scroll);
+        if self.scroll == self.viewport.max_scroll {
+            self.status = "Oldest local message • server history API is not available".into();
+        }
+    }
+
+    fn open_selected_room(&mut self) {
+        self.room = self.selected_room().cloned();
+        self.messages = self
+            .room
+            .as_ref()
+            .and_then(|room| self.room_messages.remove(&room.id))
+            .unwrap_or_default();
+        self.mode = Screen::Chat;
+        self.menu = None;
+        self.searching_rooms = false;
+        self.input.clear();
+        self.scroll = 0;
+        self.viewport = Viewport::default();
+    }
+
     fn logout(&mut self, reason: &str) {
         self.mode = Screen::Login;
         self.field = Field::Username;
@@ -390,6 +452,8 @@ impl App {
         self.confirm.clear();
         self.input.clear();
         self.messages.clear();
+        self.room_messages.clear();
+        self.viewport = Viewport::default();
         self.scroll = 0;
         self.connected = false;
         self.loading = false;
@@ -407,7 +471,10 @@ impl App {
 
     fn enter_rooms(&mut self) {
         self.mode = Screen::Rooms;
-        self.room = None;
+        if let Some(room) = self.room.take() {
+            self.room_messages
+                .insert(room.id, std::mem::take(&mut self.messages));
+        }
         self.input.clear();
         self.messages.clear();
         self.scroll = 0;
@@ -428,6 +495,8 @@ enum Action {
     FetchRooms,
     SelectRoom,
     RetrySocket,
+    ScrollUp,
+    ScrollDown,
     Back,
     Logout,
     Quit,
@@ -573,6 +642,8 @@ async fn main() -> AppResult<()> {
         status: "Log in to join the chat.".into(),
         connected: false,
         scroll: 0,
+        viewport: Viewport::default(),
+        room_messages: HashMap::new(),
         menu: None,
     };
     let (auth_tx, mut auth_rx) = mpsc::channel(1);
@@ -618,13 +689,7 @@ async fn main() -> AppResult<()> {
                             rooms_task = Some(start_rooms_fetch(&mut app, &server, &client, &rooms_tx));
                         }
                         Action::SelectRoom => {
-                            app.room = app.selected_room().cloned();
-                            app.mode = Screen::Chat;
-                            app.menu = None;
-                            app.searching_rooms = false;
-                            app.messages.clear();
-                            app.input.clear();
-                            app.scroll = 0;
+                            app.open_selected_room();
                             socket = Some(start_socket(&mut app, &server, &incoming_tx));
                         }
                         Action::RetrySocket => {
@@ -637,7 +702,7 @@ async fn main() -> AppResult<()> {
                             (incoming_tx, incoming) = mpsc::channel(128);
                             app.enter_rooms();
                         }
-                        Action::None | Action::SwitchAuth | Action::SearchRooms | Action::FinishSearch | Action::ClearSearch => {}
+                        Action::None | Action::SwitchAuth | Action::SearchRooms | Action::FinishSearch | Action::ClearSearch | Action::ScrollUp | Action::ScrollDown => {}
                     },
                     Some(Err(error)) => return Err(error.into()),
                     None => break,
@@ -748,6 +813,8 @@ mod tests {
             status: String::new(),
             connected: false,
             scroll: 0,
+            viewport: Viewport::default(),
+            room_messages: HashMap::new(),
             menu: None,
         }
     }
@@ -990,5 +1057,68 @@ mod tests {
             None,
         );
         assert!(app.menu.is_none());
+    }
+
+    #[test]
+    fn half_page_scrolling_and_menu_use_same_action_without_changing_draft() {
+        let mut app = auth_app();
+        app.mode = Screen::Chat;
+        app.connected = true;
+        app.viewport.height = 12;
+        app.viewport.max_scroll = 40;
+        app.input = "unfinished message".into();
+        app.key(press(KeyCode::Char('u'), KeyModifiers::CONTROL), None);
+        assert_eq!(app.scroll, 6);
+        open_menu(&mut app);
+        let menu = app.menu.as_mut().unwrap();
+        menu.selected = menu
+            .entries
+            .iter()
+            .position(|entry| entry.action == Action::ScrollUp)
+            .unwrap();
+        app.key(press(KeyCode::Enter, KeyModifiers::NONE), None);
+        assert_eq!(app.scroll, 12);
+        assert!(app.menu.is_none());
+        app.key(press(KeyCode::Char('d'), KeyModifiers::CONTROL), None);
+        assert_eq!(app.scroll, 6);
+        app.key(press(KeyCode::Char('d'), KeyModifiers::CONTROL), None);
+        assert_eq!(app.scroll, 0);
+        assert_eq!(app.input, "unfinished message");
+        app.push("bob: live".into());
+        assert_eq!(app.scroll, 0);
+    }
+
+    #[test]
+    fn revisiting_rooms_keeps_transcripts_separate_and_logout_clears_them() {
+        let mut app = auth_app();
+        app.mode = Screen::Rooms;
+        app.rooms = vec![
+            network::Room {
+                id: uuid::Uuid::nil(),
+                name: "One".into(),
+            },
+            network::Room {
+                id: uuid::Uuid::max(),
+                name: "Two".into(),
+            },
+        ];
+        app.open_selected_room();
+        app.push("alice: room one".into());
+        app.enter_rooms();
+        app.selected = 1;
+        app.open_selected_room();
+        assert!(app.messages.is_empty());
+        app.push("bob: room two".into());
+        app.enter_rooms();
+        app.selected = 0;
+        app.open_selected_room();
+        assert_eq!(
+            app.messages,
+            VecDeque::from(["alice: room one".to_string()])
+        );
+        assert_eq!(app.scroll, 0);
+        app.enter_rooms();
+        app.logout("Logged out");
+        assert!(app.room_messages.is_empty());
     }
 }

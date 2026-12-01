@@ -67,14 +67,29 @@ shortcut to toggle the menu. The menu does not change a form or chat draft
 until you choose an action, and incoming messages continue to arrive.
 Returning to the chatroom list does not leave the room or remove membership.
 
-In chat, use Enter to send, Backspace to edit, PgUp/PgDn to scroll, End to
+In chat, use Enter to send, Backspace to edit, Ctrl+U / Ctrl+D to scroll
+up/down half the visible chat area (also available in the action menu),
+PgUp/PgDn to scroll five lines, End to
 return to the latest message, Esc to go back to My chatrooms, Ctrl-R to retry
 a failed connection, Ctrl-L to log out, and Ctrl-C to exit. The client
 reconnects every three seconds when offline and keeps unsent drafts.
 An expired session returns to login. Messages appear only when broadcast back
 by the server; sending a frame is not a persistence acknowledgment. History
-is in memory only (2,000 messages per visit); no history fetch or replay is
-implemented by the backend.
+is in memory only (2,000 messages per room, retained when returning to the list,
+cleared on logout). While reading scrollback, incoming messages keep the
+current viewport steady; reaching the bottom resumes live following.
+
+Server history loading is blocked by the current backend implementation:
+`build_msg_router()` defines `GET /get_msgs_page`, but `main.rs` never mounts
+that router, so there is no reachable full history URL. `MsgPageCall` requires
+`which_page: i64`, `chatroom_id: Uuid`, and `user_id: Uuid`; the handler ignores
+`which_page` and uses `user_id` as the previous **message ID** in its SQL.
+The SQL expects a nullable cursor for the newest page, but the request cannot
+represent null. The response would be an array of `id`, `chatroom_id`, `user_id`,
+`username`, `content`, newest first (50 maximum). No history requests or cursor
+values are invented by this client. Live broadcasts still contain only
+`username: message`, without IDs, so live/history deduplication by ID also needs
+a backend protocol change.
 
 The client posts JSON `{ "username": "...", "password": "..." }` to
 `/auth/login` or `/auth/register`. Both return a plain-text raw JWT (valid for
