@@ -58,6 +58,9 @@ fn draw_chat(frame: &mut Frame, app: &mut App) {
     app.viewport.height = height;
     app.viewport.max_scroll = max_scroll;
     app.scroll = app.scroll.min(max_scroll);
+    if app.scroll == 0 {
+        app.clear_unread();
+    }
     let start = max_scroll.saturating_sub(app.scroll);
     let visible: Vec<_> = lines.into_iter().skip(start).take(height).collect();
     let history = app.room.as_ref().and_then(|room| app.history.get(&room.id));
@@ -93,6 +96,27 @@ fn draw_chat(frame: &mut Frame, app: &mut App) {
         ),
         areas[1],
     );
+    // Draw on the history block's bottom border, directly above the composer.
+    // This does not steal a content row when the indicator appears/disappears,
+    // so the same message remains anchored in the viewport.
+    let unread = app.unread();
+    if unread > 0 && areas[1].height >= 2 && areas[1].width > 2 {
+        frame.render_widget(
+            Paragraph::new(format!(
+                "↓ {unread} unread message{}",
+                if unread == 1 { "" } else { "s" }
+            ))
+            .alignment(Alignment::Center)
+            .yellow()
+            .bold(),
+            Rect::new(
+                areas[1].x + 1,
+                areas[1].y + areas[1].height - 1,
+                areas[1].width - 2,
+                1,
+            ),
+        );
+    }
     let input_width = areas[2].width.saturating_sub(2).max(1) as usize;
     let mut draft = String::new();
     let mut used = 0;

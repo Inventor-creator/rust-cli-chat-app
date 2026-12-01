@@ -1,9 +1,10 @@
+use crate::structs::claims::Claims;
 use crate::structs::messages::{Msg, MsgPageCall};
 
-use axum::Router;
 use axum::extract::{Json, State};
 use axum::http::StatusCode;
 use axum::routing::get;
+use axum::{Extension, Router};
 use sqlx::PgPool;
 use sqlx::types::Uuid;
 
@@ -26,8 +27,13 @@ pub async fn save_msgs(u_id: &Uuid, r_id: &Uuid, content: &str, db: &PgPool) {
 
 async fn get_msgs_pages(
     State(state): State<AppState>,
+    Extension(ex): Extension<Claims>,
     Json(page_info): Json<MsgPageCall>,
 ) -> Result<Json<Vec<Msg>>, StatusCode> {
+    if !super::rooms::is_member(&page_info.chatroom_id, &ex.id, &state.db).await {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+
     if page_info.cursor.is_none() {
         let result = sqlx::query_as!(
             Msg,

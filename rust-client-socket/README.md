@@ -77,6 +77,13 @@ An expired session returns to login. Messages appear only when broadcast back
 by the server; sending a frame is not a persistence acknowledgment. Loaded
 history is cached per room until logout. While reading scrollback, incoming messages keep the
 current viewport steady; reaching the bottom resumes live following.
+While reading scrollback, a `↓ N unread messages` indicator appears above the
+composer for incoming messages from other users. Ctrl+D, PgDn, End, or the
+menu's Scroll down action clears it when reaching the bottom. Pagination and
+your own messages do not increment it. The indicator does not reduce the
+visible history area. Counts are cleared on returning to the room list.
+Live messages have no IDs, so duplicate live deliveries cannot be distinguished
+from legitimate repeated messages; each received chat frame counts separately.
 
 Opening a room fetches `GET /router/get_msgs_page` with the raw JWT in
 `Authorization` and a JSON body containing `which_page`, `chatroom_id`,

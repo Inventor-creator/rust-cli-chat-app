@@ -51,6 +51,7 @@ struct HistoryState {
     requested: bool,
     error: Option<String>,
     seen: HashSet<uuid::Uuid>,
+    unread: usize,
 }
 
 impl Default for HistoryState {
@@ -63,6 +64,7 @@ impl Default for HistoryState {
             requested: true,
             error: None,
             seen: HashSet::new(),
+            unread: 0,
         }
     }
 }
@@ -95,6 +97,49 @@ enum Field {
 }
 
 impl App {
+    fn unread(&self) -> usize {
+        self.room
+            .as_ref()
+            .and_then(|room| self.history.get(&room.id))
+            .map_or(0, |history| history.unread)
+    }
+
+    fn clear_unread(&mut self) {
+        if let Some(history) = self
+            .room
+            .as_ref()
+            .and_then(|room| self.history.get_mut(&room.id))
+        {
+            history.unread = 0;
+        }
+    }
+
+    fn receive_live(&mut self, message: String) {
+        if self.mode != Screen::Chat || self.room.is_none() {
+            return;
+        }
+        let was_at_bottom = self.scroll == 0;
+        // The current live protocol has no message IDs. Do not deduplicate by
+        // text: two identical messages may both be legitimate sends.
+        let own = message.starts_with(&format!("{}: ", self.username));
+        let is_chat = message.split_once(": ").is_some();
+        if was_at_bottom {
+            self.clear_unread();
+        } else if !own && is_chat {
+            let room_id = self.room.as_ref().expect("active room").id;
+            let history = self.history.entry(room_id).or_default();
+            history.unread = history.unread.saturating_add(1);
+        }
+        self.push(message);
+    }
+
+    fn scroll_down(&mut self, lines: usize) {
+        self.scroll = self.scroll.saturating_sub(lines);
+        if self.scroll == 0 {
+            self.clear_unread();
+        }
+    }
+
     fn push(&mut self, message: String) {
         // scroll is the rendered-line distance from the bottom. Add the new
         // message's height only while reading scrollback to keep its anchor.
@@ -225,8 +270,8 @@ impl App {
                 return self.activate(Action::ScrollDown);
             }
             KeyCode::PageUp => self.scroll_up(5),
-            KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(5),
-            KeyCode::End => self.scroll = 0,
+            KeyCode::PageDown => self.scroll_down(5),
+            KeyCode::End => self.scroll_down(usize::MAX),
             KeyCode::Backspace => {
                 self.input.pop();
             }
@@ -368,9 +413,7 @@ impl App {
                 Action::None
             }
             Action::ScrollDown if self.mode == Screen::Chat => {
-                self.scroll = self
-                    .scroll
-                    .saturating_sub((self.viewport.height / 2).max(1));
+                self.scroll_down((self.viewport.height / 2).max(1));
                 Action::None
             }
             Action::Authenticate
@@ -507,6 +550,7 @@ impl App {
         self.searching_rooms = false;
         self.input.clear();
         self.scroll = 0;
+        self.clear_unread();
         self.viewport = Viewport::default();
     }
 
@@ -537,6 +581,7 @@ impl App {
     }
 
     fn enter_rooms(&mut self) {
+        self.clear_unread();
         self.mode = Screen::Rooms;
         if let Some(room) = self.room.take() {
             self.room_messages
@@ -869,7 +914,7 @@ async fn main() -> AppResult<()> {
                             app.status = text;
                         }
                     }
-                    Some(network::Update::Message(text)) if app.mode == Screen::Chat => app.push(text),
+                    Some(network::Update::Message(text)) if app.mode == Screen::Chat => app.receive_live(text),
                     Some(network::Update::Expired) if app.mode == Screen::Chat => {
                         close_socket(&mut socket).await;
                         (incoming_tx, incoming) = mpsc::channel(128);
@@ -1342,5 +1387,99 @@ mod tests {
         app.merge_history(id, Vec::new());
         assert!(app.history[&id].exhausted);
         assert_eq!(app.history[&id].cursor, Some(uuid::Uuid::from_u128(1)));
+    }
+
+    #[test]
+    fn unread_keeps_viewport_until_scrolling_to_bottom_and_then_follows() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = auth_app();
+        app.username = "alice".into();
+        app.mode = Screen::Chat;
+        let id = uuid::Uuid::nil();
+        app.room = Some(network::Room {
+            id,
+            name: "Friends".into(),
+        });
+        app.input = "unfinished draft".into();
+        for n in 1..=60 {
+            app.push(format!("bob: message {n}"));
+        }
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+        app.key(press(KeyCode::Char('u'), KeyModifiers::CONTROL), None);
+        terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+        let row = |terminal: &Terminal<TestBackend>, y| {
+            (1..79)
+                .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                .collect::<String>()
+        };
+        let top_before = row(&terminal, 4);
+        app.receive_live("bob: first new message".into());
+        terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+        assert_eq!(row(&terminal, 4), top_before);
+        assert!(row(&terminal, 19).contains("↓ 1 unread message"));
+        app.receive_live("carol: second new message".into());
+        terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+        assert_eq!(row(&terminal, 4), top_before);
+        assert!(row(&terminal, 19).contains("↓ 2 unread messages"));
+        app.key(press(KeyCode::Char('d'), KeyModifiers::CONTROL), None);
+        terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+        assert!(app.scroll > 0);
+        assert_eq!(app.unread(), 2);
+        assert!(row(&terminal, 19).contains("↓ 2 unread messages"));
+        app.key(press(KeyCode::Char('d'), KeyModifiers::CONTROL), None);
+        terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+        assert_eq!(app.scroll, 0);
+        assert_eq!(app.unread(), 0);
+        assert!(!row(&terminal, 19).contains("unread"));
+        app.receive_live("bob: follow this message".into());
+        terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+        assert_eq!(app.scroll, 0);
+        assert_eq!(app.unread(), 0);
+        assert!(row(&terminal, 18).contains("follow this message"));
+        assert_eq!(app.input, "unfinished draft");
+    }
+
+    #[test]
+    fn history_own_messages_and_room_navigation_do_not_leak_unread() {
+        let mut app = auth_app();
+        app.username = "alice".into();
+        let id = uuid::Uuid::nil();
+        app.room = Some(network::Room {
+            id,
+            name: "One".into(),
+        });
+        app.mode = Screen::Chat;
+        app.scroll = 10;
+        app.viewport.width = 78;
+        app.receive_live("bob: unread".into());
+        assert_eq!(app.unread(), 1);
+        app.receive_live("alice: my message".into());
+        assert_eq!(app.unread(), 1);
+        app.merge_history(id, vec![history_message(id, 1, "older")]);
+        app.merge_history(id, vec![history_message(id, 1, "older")]);
+        assert_eq!(app.unread(), 1);
+        app.scroll_down(5);
+        assert_eq!(app.unread(), 1);
+        app.key(press(KeyCode::End, KeyModifiers::NONE), None);
+        assert_eq!(app.unread(), 0);
+        app.scroll = 1;
+        app.receive_live("bob: new".into());
+        app.key(press(KeyCode::PageDown, KeyModifiers::NONE), None);
+        assert_eq!(app.unread(), 0);
+        app.scroll = 1;
+        app.receive_live("bob: another".into());
+        app.enter_rooms();
+        assert_eq!(app.unread(), 0);
+        app.receive_live("bob: inactive".into());
+        let other = uuid::Uuid::max();
+        app.rooms = vec![network::Room {
+            id: other,
+            name: "Two".into(),
+        }];
+        app.open_selected_room();
+        assert_eq!(app.unread(), 0);
+        assert_eq!(app.history[&id].unread, 0);
+        assert!(app.messages.is_empty());
     }
 }
