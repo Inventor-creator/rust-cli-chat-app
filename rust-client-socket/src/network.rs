@@ -50,6 +50,69 @@ pub struct Room {
     pub name: String,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+pub struct HistoryMessage {
+    pub id: Uuid,
+    pub chatroom_id: Uuid,
+    pub username: String,
+    pub content: String,
+}
+
+#[derive(Serialize)]
+struct HistoryRequest {
+    which_page: i64,
+    chatroom_id: Uuid,
+    user_id: Uuid,
+    cursor: Option<Uuid>,
+}
+
+pub async fn fetch_history(
+    client: &Client,
+    server: &Url,
+    session: &Session,
+    room_id: Uuid,
+    cursor: Option<Uuid>,
+    page: i64,
+) -> Result<Vec<HistoryMessage>, RoomsError> {
+    if remaining(session.expires_at).is_none() {
+        return Err(RoomsError::Expired);
+    }
+    let url = endpoint_url(server, "/router/get_msgs_page")
+        .map_err(|_| RoomsError::Failed("Invalid history URL".into()))?;
+    let response = client
+        .request(Method::GET, url)
+        .header("Authorization", &session.token)
+        .json(&HistoryRequest {
+            which_page: page,
+            chatroom_id: room_id,
+            user_id: session.user_id,
+            cursor,
+        })
+        .send()
+        .await
+        .map_err(|_| {
+            RoomsError::Failed("History connection failed • Ctrl+U at top to retry".into())
+        })?;
+    if response.status() == StatusCode::UNAUTHORIZED {
+        return Err(RoomsError::Expired);
+    }
+    if !response.status().is_success() {
+        return Err(RoomsError::Failed(format!(
+            "History failed (HTTP {}) • Ctrl+U at top to retry",
+            response.status()
+        )));
+    }
+    let messages = response.json::<Vec<HistoryMessage>>().await.map_err(|_| {
+        RoomsError::Failed("Invalid history response • Ctrl+U at top to retry".into())
+    })?;
+    if messages.iter().any(|msg| msg.chatroom_id != room_id) {
+        return Err(RoomsError::Failed(
+            "History response contains another room's messages".into(),
+        ));
+    }
+    Ok(messages)
+}
+
 #[derive(Serialize)]
 struct GetRooms {
     user_id: Uuid,
@@ -289,7 +352,7 @@ async fn connection(
     updates
         .send(Update::Status {
             connected: true,
-            text: "Connected • live messages only".into(),
+            text: "Connected".into(),
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -706,5 +769,68 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn history_request_uses_get_raw_token_and_nullable_message_cursor() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = server_url(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let room_id = Uuid::from_u128(10);
+        let session = test_session();
+        let user_id = session.user_id;
+        let server_task = tokio::spawn(async move {
+            for cursor in [None, Some(Uuid::from_u128(9))] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                loop {
+                    let mut chunk = [0; 2048];
+                    let n = stream.read(&mut chunk).await.unwrap();
+                    assert!(n > 0);
+                    request.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&request);
+                    if let Some((headers, body)) = text.split_once("\r\n\r\n") {
+                        let size: usize = headers
+                            .lines()
+                            .find_map(|line| {
+                                line.to_ascii_lowercase()
+                                    .strip_prefix("content-length: ")
+                                    .and_then(|value| value.parse().ok())
+                            })
+                            .unwrap_or(0);
+                        if body.len() >= size {
+                            break;
+                        }
+                    }
+                }
+                let text = String::from_utf8(request).unwrap();
+                let (headers, body) = text.split_once("\r\n\r\n").unwrap();
+                assert!(headers.starts_with("GET /router/get_msgs_page HTTP/1.1"));
+                assert!(
+                    headers
+                        .to_ascii_lowercase()
+                        .contains("authorization: raw-test-token")
+                );
+                let body: serde_json::Value = serde_json::from_str(body).unwrap();
+                assert_eq!(body["chatroom_id"], room_id.to_string());
+                assert_eq!(body["user_id"], user_id.to_string());
+                assert_eq!(body["cursor"], serde_json::to_value(cursor).unwrap());
+                let response = format!(
+                    r#"[{{"id":"{}","chatroom_id":"{room_id}","user_id":"{user_id}","username":"bob","content":"hello"}}]"#,
+                    Uuid::from_u128(9)
+                );
+                stream.write_all(format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()
+                ).as_bytes()).await.unwrap();
+            }
+        });
+        let client = Client::new();
+        for (page, cursor) in [(0, None), (1, Some(Uuid::from_u128(9)))] {
+            let result = fetch_history(&client, &server, &session, room_id, cursor, page)
+                .await
+                .unwrap();
+            assert_eq!(result[0].username, "bob");
+            assert_eq!(result[0].content, "hello");
+        }
+        server_task.await.unwrap();
     }
 }

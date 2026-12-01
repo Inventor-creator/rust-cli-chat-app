@@ -74,22 +74,24 @@ return to the latest message, Esc to go back to My chatrooms, Ctrl-R to retry
 a failed connection, Ctrl-L to log out, and Ctrl-C to exit. The client
 reconnects every three seconds when offline and keeps unsent drafts.
 An expired session returns to login. Messages appear only when broadcast back
-by the server; sending a frame is not a persistence acknowledgment. History
-is in memory only (2,000 messages per room, retained when returning to the list,
-cleared on logout). While reading scrollback, incoming messages keep the
+by the server; sending a frame is not a persistence acknowledgment. Loaded
+history is cached per room until logout. While reading scrollback, incoming messages keep the
 current viewport steady; reaching the bottom resumes live following.
 
-Server history loading is blocked by the current backend implementation:
-`build_msg_router()` defines `GET /get_msgs_page`, but `main.rs` never mounts
-that router, so there is no reachable full history URL. `MsgPageCall` requires
-`which_page: i64`, `chatroom_id: Uuid`, and `user_id: Uuid`; the handler ignores
-`which_page` and uses `user_id` as the previous **message ID** in its SQL.
-The SQL expects a nullable cursor for the newest page, but the request cannot
-represent null. The response would be an array of `id`, `chatroom_id`, `user_id`,
-`username`, `content`, newest first (50 maximum). No history requests or cursor
-values are invented by this client. Live broadcasts still contain only
-`username: message`, without IDs, so live/history deduplication by ID also needs
-a backend protocol change.
+Opening a room fetches `GET /router/get_msgs_page` with the raw JWT in
+`Authorization` and a JSON body containing `which_page`, `chatroom_id`,
+`user_id`, and `cursor`. The first cursor is null; older pages use the oldest
+message ID from the last successful page. The backend currently ignores
+`which_page` and `user_id`, but the client includes both required fields.
+Responses contain up to 50 messages, newest first. The TUI displays them
+oldest first as `username: content`, using the response's `username` field.
+Scrolling to the top requests another page, one at a time, without shifting
+the current viewport. A short/empty page stops pagination; failures preserve
+the cursor and can be retried with Ctrl+U at the top.
+History is deduplicated by message ID. Live broadcasts still contain only
+`username: message`, without IDs: an overlapping live/history message can
+appear twice. Matching by text would incorrectly discard legitimate repeated
+messages, so the client does not do that.
 
 The client posts JSON `{ "username": "...", "password": "..." }` to
 `/auth/login` or `/auth/register`. Both return a plain-text raw JWT (valid for
@@ -97,8 +99,9 @@ one hour), which the client sends in the WebSocket `Authorization` header at
 `/router/connect_to_room/{room_id}` using the selected room UUID.
 `GET /router/get_rooms` expects JSON `{ "user_id": "<UUID>" }` and returns a JSON
 array of `{ "id": "<UUID>", "name": "..." }`. The client sends the same raw
-JWT in the `Authorization` header, but the current room-list handler does
-not validate it; it trusts `user_id` in the request body. The token and
+JWT in the `Authorization` header. Middleware validates the token, but the
+room-list and history handlers do not check that the requested data belongs
+to that identity. The token and
 password remain in process memory only; returning to the room list closes
 the socket without logging out. The backend
 requires `DATABASE_URL` (PostgreSQL with `users` and `users_passes` tables)

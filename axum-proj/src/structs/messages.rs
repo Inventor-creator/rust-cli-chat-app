@@ -15,4 +15,5 @@ pub struct MsgPageCall {
     pub which_page: i64,
     pub chatroom_id: Uuid,
     pub user_id: Uuid,
+    pub cursor: Option<Uuid>,
 }

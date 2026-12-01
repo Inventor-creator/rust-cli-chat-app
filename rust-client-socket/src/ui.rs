@@ -60,14 +60,29 @@ fn draw_chat(frame: &mut Frame, app: &mut App) {
     app.scroll = app.scroll.min(max_scroll);
     let start = max_scroll.saturating_sub(app.scroll);
     let visible: Vec<_> = lines.into_iter().skip(start).take(height).collect();
-    let title = if app.scroll == 0 {
-        " Messages • live (server history unavailable) "
+    let history = app.room.as_ref().and_then(|room| app.history.get(&room.id));
+    let title = if history.is_some_and(|history| history.loading) {
+        " Messages • loading history… ".to_string()
+    } else if let Some(error) = history.and_then(|history| history.error.as_ref()) {
+        format!(" Messages • {error} ")
     } else {
-        " Messages • scrollback "
+        format!(
+            " Messages • {}{} ",
+            if app.scroll == 0 {
+                "live"
+            } else {
+                "scrollback"
+            },
+            if history.is_some_and(|history| history.exhausted) {
+                " • start of history"
+            } else {
+                ""
+            }
+        )
     };
     frame.render_widget(
         Paragraph::new(if app.messages.is_empty() {
-            vec![Line::from("No live messages yet. Say hello below.").dark_gray()]
+            vec![Line::from("No messages loaded yet.").dark_gray()]
         } else {
             visible
         })
@@ -397,6 +412,7 @@ mod tests {
                 scroll: 0,
                 viewport: Default::default(),
                 room_messages: Default::default(),
+                history: Default::default(),
                 menu: None,
             };
             terminal.draw(|f| draw(f, &mut app)).expect("render");
@@ -468,6 +484,7 @@ mod tests {
             scroll: 0,
             viewport: Default::default(),
             room_messages: Default::default(),
+            history: Default::default(),
             menu: None,
         };
         terminal.draw(|f| draw(f, &mut app)).expect("render");
@@ -506,6 +523,7 @@ mod tests {
             scroll: 0,
             viewport: Default::default(),
             room_messages: Default::default(),
+            history: Default::default(),
             menu: None,
         };
         let row = |terminal: &Terminal<TestBackend>, y| {
@@ -552,6 +570,7 @@ mod tests {
             scroll: 0,
             viewport: Default::default(),
             room_messages: Default::default(),
+            history: Default::default(),
             menu: None,
         };
         for mode in [Screen::Login, Screen::Register, Screen::Rooms, Screen::Chat] {

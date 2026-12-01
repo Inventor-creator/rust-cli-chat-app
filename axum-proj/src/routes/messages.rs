@@ -28,6 +28,28 @@ async fn get_msgs_pages(
     State(state): State<AppState>,
     Json(page_info): Json<MsgPageCall>,
 ) -> Result<Json<Vec<Msg>>, StatusCode> {
+    if page_info.cursor.is_none() {
+        let result = sqlx::query_as!(
+            Msg,
+            "SELECT
+                m.id AS id,
+                m.chatroom_id AS chatroom_id,
+                m.user_id AS user_id,
+                u.username AS username,
+                m.content AS content
+            FROM messages m
+            INNER JOIN users u ON m.user_id = u.id
+            WHERE m.chatroom_id = $1
+            ORDER BY m.created_at DESC, m.id DESC
+            LIMIT 50;",
+            page_info.chatroom_id,
+        )
+        .fetch_all(&state.db)
+        .await
+        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?;
+        return Ok(Json(result));
+    }
+
     let result = sqlx::query_as!(
         Msg,
         "SELECT
@@ -40,8 +62,7 @@ async fn get_msgs_pages(
         INNER JOIN users u ON m.user_id = u.id
         WHERE m.chatroom_id = $1
         AND (
-            $2::uuid IS NULL
-            OR (m.created_at, m.id) < (
+                (m.created_at, m.id) < (
                 SELECT created_at, id
                 FROM messages
                 WHERE id = $2 AND chatroom_id = $1
@@ -50,7 +71,7 @@ async fn get_msgs_pages(
         ORDER BY m.created_at DESC, m.id DESC
         LIMIT 50;",
         page_info.chatroom_id,
-        page_info.user_id,
+        page_info.cursor,
     )
     .fetch_all(&state.db)
     .await

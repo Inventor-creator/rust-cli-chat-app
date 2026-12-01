@@ -2,7 +2,7 @@ mod network;
 mod ui;
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     error::Error,
     time::Duration,
 };
@@ -15,7 +15,6 @@ use tokio::{
 };
 
 type AppResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
-const HISTORY_LIMIT: usize = 2_000;
 
 struct App {
     username: String,
@@ -40,7 +39,37 @@ struct App {
     scroll: usize,
     viewport: Viewport,
     room_messages: HashMap<uuid::Uuid, VecDeque<String>>,
+    history: HashMap<uuid::Uuid, HistoryState>,
     menu: Option<Menu>,
+}
+
+struct HistoryState {
+    cursor: Option<uuid::Uuid>,
+    page: i64,
+    exhausted: bool,
+    loading: bool,
+    requested: bool,
+    error: Option<String>,
+    seen: HashSet<uuid::Uuid>,
+}
+
+impl Default for HistoryState {
+    fn default() -> Self {
+        Self {
+            cursor: None,
+            page: 0,
+            exhausted: false,
+            loading: false,
+            requested: true,
+            error: None,
+            seen: HashSet::new(),
+        }
+    }
+}
+
+struct HistoryLoad {
+    room_id: uuid::Uuid,
+    task: JoinHandle<Result<Vec<network::HistoryMessage>, network::RoomsError>>,
 }
 
 #[derive(Default)]
@@ -73,9 +102,6 @@ impl App {
             self.scroll = self.scroll.saturating_add(
                 ui::message_lines(&message, &self.username, self.viewport.width.max(1)).len(),
             );
-        }
-        if self.messages.len() == HISTORY_LIMIT {
-            self.messages.pop_front();
         }
         self.messages.push_back(message);
     }
@@ -424,8 +450,48 @@ impl App {
             .scroll
             .saturating_add(lines)
             .min(self.viewport.max_scroll);
-        if self.scroll == self.viewport.max_scroll {
-            self.status = "Oldest local message • server history API is not available".into();
+        if self.scroll == self.viewport.max_scroll
+            && let Some(room) = &self.room
+        {
+            let history = self.history.entry(room.id).or_default();
+            if !history.loading && !history.exhausted {
+                history.requested = true;
+            }
+        }
+    }
+
+    fn merge_history(&mut self, room_id: uuid::Uuid, messages: Vec<network::HistoryMessage>) {
+        if self.mode != Screen::Chat || self.room.as_ref().map(|r| r.id) != Some(room_id) {
+            return;
+        }
+        if messages
+            .iter()
+            .any(|message| message.chatroom_id != room_id)
+        {
+            let history = self.history.entry(room_id).or_default();
+            history.loading = false;
+            history.error = Some("History response contains another room's messages".into());
+            return;
+        }
+        let history = self.history.entry(room_id).or_default();
+        let next_cursor = messages.last().map(|message| message.id);
+        history.exhausted = messages.len() < 50 || next_cursor == history.cursor;
+        if next_cursor.is_some() {
+            history.cursor = next_cursor;
+        }
+        history.page += 1;
+        history.loading = false;
+        history.requested = false;
+        history.error = None;
+        // Server order is newest-first. Repeated push_front gives chronological
+        // order, before live messages that arrived during the HTTP request.
+        // Distance from bottom stays unchanged: prepending preserves the viewport.
+        for message in messages {
+            if history.seen.insert(message.id) {
+                let text = format!("{}: {}", message.username, message.content);
+                self.messages
+                    .push_front(text.chars().filter(|c| !c.is_control()).collect());
+            }
         }
     }
 
@@ -453,6 +519,7 @@ impl App {
         self.input.clear();
         self.messages.clear();
         self.room_messages.clear();
+        self.history.clear();
         self.viewport = Viewport::default();
         self.scroll = 0;
         self.connected = false;
@@ -644,6 +711,7 @@ async fn main() -> AppResult<()> {
         scroll: 0,
         viewport: Viewport::default(),
         room_messages: HashMap::new(),
+        history: HashMap::new(),
         menu: None,
     };
     let (auth_tx, mut auth_rx) = mpsc::channel(1);
@@ -651,15 +719,62 @@ async fn main() -> AppResult<()> {
     let mut rooms_task: Option<JoinHandle<()>> = None;
     let (mut incoming_tx, mut incoming) = mpsc::channel(128);
     let mut socket: Option<SocketConnection> = None;
+    let mut history_load: Option<HistoryLoad> = None;
     let mut terminal = ratatui::init();
     let result = async {
         let mut events = EventStream::new();
         loop {
+            let active_room = (app.mode == Screen::Chat).then(|| app.room.as_ref().map(|r| r.id)).flatten();
+            if history_load.as_ref().is_some_and(|load| Some(load.room_id) != active_room) {
+                let load = history_load.take().expect("pending history");
+                load.task.abort();
+                if let Some(history) = app.history.get_mut(&load.room_id) {
+                    history.loading = false;
+                    history.requested = true;
+                }
+            }
+            if history_load.is_none()
+                && let (Some(room_id), Some(session)) = (active_room, app.session.as_ref())
+            {
+                let history = app.history.entry(room_id).or_default();
+                if history.requested && !history.exhausted && !history.loading {
+                    history.loading = true;
+                    history.requested = false;
+                    history.error = None;
+                    let (client, server, session) = (client.clone(), server.clone(), session.clone());
+                    let (cursor, page) = (history.cursor, history.page);
+                    history_load = Some(HistoryLoad {
+                        room_id,
+                        task: tokio::spawn(async move {
+                            network::fetch_history(&client, &server, &session, room_id, cursor, page).await
+                        }),
+                    });
+                }
+            }
             terminal.draw(|frame| ui::draw(frame, &mut app))?;
             let time_left = app.session.as_ref().map(|session| {
                 network::remaining(session.expires_at).unwrap_or_default()
             });
             tokio::select! {
+                result = async { (&mut history_load.as_mut().expect("history request").task).await }, if history_load.is_some() => {
+                    let load = history_load.take().expect("completed history");
+                    match result {
+                        Ok(Ok(messages)) => app.merge_history(load.room_id, messages),
+                        Ok(Err(network::RoomsError::Expired)) => {
+                            close_socket(&mut socket).await;
+                            (incoming_tx, incoming) = mpsc::channel(128);
+                            app.logout("Session expired. Please log in again.");
+                        }
+                        result => {
+                            let history = app.history.entry(load.room_id).or_default();
+                            history.loading = false;
+                            history.error = Some(match result {
+                                Ok(Err(network::RoomsError::Failed(error))) => error,
+                                _ => "History load interrupted • Ctrl+U at top to retry".into(),
+                            });
+                        }
+                    }
+                }
                 event = events.next() => match event {
                     Some(Ok(Event::Key(key))) => match app.key(key, socket.as_ref().map(|s| &s.outgoing)) {
                         Action::Quit => break,
@@ -776,6 +891,9 @@ async fn main() -> AppResult<()> {
     }
     .await;
     close_socket(&mut socket).await;
+    if let Some(load) = history_load {
+        load.task.abort();
+    }
     if let Some(task) = rooms_task {
         task.abort();
     }
@@ -815,6 +933,7 @@ mod tests {
             scroll: 0,
             viewport: Viewport::default(),
             room_messages: HashMap::new(),
+            history: HashMap::new(),
             menu: None,
         }
     }
@@ -1120,5 +1239,108 @@ mod tests {
         app.enter_rooms();
         app.logout("Logged out");
         assert!(app.room_messages.is_empty());
+    }
+
+    fn history_message(room_id: uuid::Uuid, id: u128, content: &str) -> network::HistoryMessage {
+        network::HistoryMessage {
+            id: uuid::Uuid::from_u128(id),
+            chatroom_id: room_id,
+            username: "bob".into(),
+            content: content.into(),
+        }
+    }
+
+    #[test]
+    fn history_uses_username_orders_chronologically_and_keeps_live_messages() {
+        let mut app = auth_app();
+        let id = uuid::Uuid::nil();
+        app.room = Some(network::Room {
+            id,
+            name: "Friends".into(),
+        });
+        app.mode = Screen::Chat;
+        app.push("alice: received during load".into());
+        app.merge_history(
+            id,
+            vec![
+                history_message(id, 2, "newer"),
+                history_message(id, 1, "older"),
+            ],
+        );
+        assert_eq!(
+            app.messages,
+            VecDeque::from([
+                "bob: older".to_string(),
+                "bob: newer".to_string(),
+                "alice: received during load".to_string()
+            ])
+        );
+        assert_eq!(app.history[&id].cursor, Some(uuid::Uuid::from_u128(1)));
+        assert!(app.history[&id].exhausted);
+        app.merge_history(
+            id,
+            vec![
+                history_message(id, 2, "newer"),
+                history_message(id, 1, "older"),
+            ],
+        );
+        assert_eq!(app.messages.len(), 3);
+        app.enter_rooms();
+        let other = uuid::Uuid::max();
+        app.room = Some(network::Room {
+            id: other,
+            name: "Other".into(),
+        });
+        app.mode = Screen::Chat;
+        app.merge_history(id, vec![history_message(id, 3, "stale")]);
+        assert!(app.messages.is_empty());
+    }
+
+    #[test]
+    fn older_page_preserves_rendered_view_and_cursor_then_exhausts() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = auth_app();
+        let id = uuid::Uuid::nil();
+        app.room = Some(network::Room {
+            id,
+            name: "Friends".into(),
+        });
+        app.mode = Screen::Chat;
+        app.input = "keep my draft".into();
+        let page = (51..=100)
+            .rev()
+            .map(|n| history_message(id, n, &format!("message {n}")))
+            .collect();
+        app.merge_history(id, page);
+        assert!(!app.history[&id].exhausted);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| ui::draw(frame, &mut app)).unwrap();
+        app.scroll_up(usize::MAX);
+        terminal.draw(|frame| ui::draw(frame, &mut app)).unwrap();
+        let view = |terminal: &Terminal<TestBackend>| {
+            let buffer = terminal.backend().buffer();
+            (4..19)
+                .flat_map(|y| (1..79).map(move |x| buffer[(x, y)].symbol().to_owned()))
+                .collect::<String>()
+        };
+        let before = view(&terminal);
+        let offset = app.scroll;
+        let older = (1..=50)
+            .rev()
+            .map(|n| history_message(id, n, &format!("message {n}")))
+            .collect();
+        app.merge_history(id, older);
+        terminal.draw(|frame| ui::draw(frame, &mut app)).unwrap();
+        assert_eq!(view(&terminal), before);
+        assert_eq!(app.scroll, offset);
+        assert_eq!(app.input, "keep my draft");
+        assert_eq!(app.history[&id].cursor, Some(uuid::Uuid::from_u128(1)));
+        assert_eq!(app.history[&id].page, 2);
+        app.push("alice: live while reading".into());
+        terminal.draw(|frame| ui::draw(frame, &mut app)).unwrap();
+        assert_eq!(view(&terminal), before);
+        app.merge_history(id, Vec::new());
+        assert!(app.history[&id].exhausted);
+        assert_eq!(app.history[&id].cursor, Some(uuid::Uuid::from_u128(1)));
     }
 }
